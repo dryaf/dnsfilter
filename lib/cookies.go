@@ -68,8 +68,8 @@ func (resolver *Resolver) exchangeWithCookies(ctx context.Context, request *dns.
 	query.IsEdns0().Option = options
 	for attempt := 0; attempt < 2; attempt++ {
 		reply, err := resolver.exchange(ctx, query, logger)
-		if err != nil || reply == nil {
-			return reply, err
+		if err != nil {
+			return nil, err
 		}
 		serverCookie, err := responseCookie(reply, clientCookie)
 		if err != nil {

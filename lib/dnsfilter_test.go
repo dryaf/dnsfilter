@@ -446,6 +446,9 @@ func TestCacheSeparatesRequestSemantics(t *testing.T) {
 }
 
 func TestUDPResponseLimitsAndTCPFallback(t *testing.T) {
+	const answerCount = 900
+	// This RRset fits in a TCP frame only with DNS name compression.
+	name := strings.Repeat("x", 55) + ".example."
 	for _, advertised := range []uint16{0, 128, 512, 1232, 4096} {
 		t.Run(fmt.Sprintf("EDNS-size=%d", advertised), func(t *testing.T) {
 			calls := 0
@@ -454,15 +457,15 @@ func TestUDPResponseLimitsAndTCPFallback(t *testing.T) {
 					"resolver_unfiltered": {dnsClient: &mockDNSClient{Handler: func(query *dns.Msg) (*dns.Msg, error) {
 						calls++
 						reply := new(dns.Msg).SetReply(query)
-						for i := 1; i <= 100; i++ {
-							reply.Answer = append(reply.Answer, &dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, byte(i))})
+						for i := 1; i <= answerCount; i++ {
+							reply.Answer = append(reply.Answer, &dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, byte(i>>8), byte(i&255))})
 						}
 						return reply, nil
 					}}},
 				}},
 				Cache: NewDNSCache(10, 1), stats: &Stats{},
 			}
-			query := new(dns.Msg).SetQuestion("large.example.", dns.TypeA)
+			query := new(dns.Msg).SetQuestion(name, dns.TypeA)
 			limit := dns.MinMsgSize
 			if advertised != 0 {
 				query.SetEdns0(advertised, false)
@@ -485,13 +488,76 @@ func TestUDPResponseLimitsAndTCPFallback(t *testing.T) {
 			}
 			writer.remoteAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53000}
 			filter.Resolve(writer, query)
-			if writer.lastMsg.Truncated || len(writer.lastMsg.Answer) != 100 {
-				t.Fatalf("TCP fallback received an incomplete cached answer: %v", writer.lastMsg)
+			if writer.lastMsg.Truncated || len(writer.lastMsg.Answer) != answerCount {
+				t.Fatalf("TCP fallback received %d answers, TC=%v", len(writer.lastMsg.Answer), writer.lastMsg.Truncated)
+			}
+			wire, err := writer.lastMsg.Pack()
+			if err != nil || len(wire) > dns.MaxMsgSize {
+				t.Fatalf("invalid TCP response: size=%d error=%v", len(wire), err)
 			}
 			if calls != 1 {
 				t.Errorf("expected one upstream call, got %d", calls)
 			}
 		})
+	}
+}
+
+func TestUDPResponseLimitsWithLargeOPT(t *testing.T) {
+	for _, oversizedEDE := range []bool{false, true} {
+		t.Run(fmt.Sprintf("oversizedEDE=%v", oversizedEDE), func(t *testing.T) {
+			query := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+			query.SetEdns0(512, true)
+			reply, _ := handlerPass(query)
+			reply.SetEdns0(1232, true)
+			ede := &dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeStaleAnswer}
+			if oversizedEDE {
+				ede.ExtraText = strings.Repeat("x", 600)
+			}
+			reply.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_PADDING{Padding: make([]byte, 600)}, ede}
+			writer := localResponseWriter()
+			if err := writeDNSResponse(writer, query, reply); err != nil {
+				t.Fatal(err)
+			}
+			got := writer.lastMsg
+			wire, err := got.Pack()
+			if err != nil || len(wire) > 512 || got.Truncated != oversizedEDE {
+				t.Fatalf("size=%d TC=%v error=%v", len(wire), got.Truncated, err)
+			}
+			opt := got.IsEdns0()
+			if opt == nil || !opt.Do() || got.Id != query.Id || got.Question[0] != query.Question[0] {
+				t.Fatalf("lost client request semantics: %v", got)
+			}
+			if !oversizedEDE && (len(got.Answer) != 1 || len(opt.Option) != 1 || opt.Option[0] != ede) {
+				t.Fatalf("removing padding lost the answer or EDE: %v", got)
+			}
+		})
+	}
+}
+
+func TestOversizedTCPResponseReturnsSERVFAIL(t *testing.T) {
+	query := new(dns.Msg).SetQuestion("large.example.", dns.TypeTXT)
+	query.SetEdns0(1232, false)
+	reply := new(dns.Msg).SetReply(query)
+	txt := &dns.TXT{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET}}
+	reply.Answer = []dns.RR{txt}
+	reply.Compress = true
+	// A maximum-size upstream response can overflow when the proxy adds OPT.
+	for remaining := dns.MaxMsgSize - reply.Len(); remaining > 0; {
+		n := min(remaining, 256)
+		txt.Txt = append(txt.Txt, strings.Repeat("x", n-1))
+		remaining -= n
+	}
+	wire, err := reply.Pack()
+	if err != nil || len(wire) != dns.MaxMsgSize {
+		t.Fatalf("invalid fixture: size=%d error=%v", len(wire), err)
+	}
+	writer := &mockResponseWriter{remoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}
+	if err := writeDNSResponse(writer, query, reply); err != nil {
+		t.Fatal(err)
+	}
+	got := writer.lastMsg
+	if got.Rcode != dns.RcodeServerFailure || got.Id != query.Id || got.Truncated || got.Len() > dns.MaxMsgSize {
+		t.Fatalf("unexpected TCP fallback: header=%v size=%d", got.MsgHdr, got.Len())
 	}
 }
 

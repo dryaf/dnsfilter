@@ -348,6 +348,46 @@ func TestDoHAccountsForHTTPAge(t *testing.T) {
 	}
 }
 
+func TestResolverRejectsMismatchedReplies(t *testing.T) {
+	for name, change := range map[string]func(*dns.Msg){
+		"query":            func(m *dns.Msg) { m.Response = false },
+		"opcode":           func(m *dns.Msg) { m.Opcode = dns.OpcodeNotify },
+		"id":               func(m *dns.Msg) { m.Id++ },
+		"missing question": func(m *dns.Msg) { m.Question = nil },
+		"extra question":   func(m *dns.Msg) { m.Question = append(m.Question, m.Question[0]) },
+		"name":             func(m *dns.Msg) { m.Question[0].Name = "other.example." },
+		"type":             func(m *dns.Msg) { m.Question[0].Qtype = dns.TypeAAAA },
+		"class":            func(m *dns.Msg) { m.Question[0].Qclass = dns.ClassCHAOS },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resolver := newTestDoHResolver(t, func(query *dns.Msg) *dns.Msg {
+				reply := new(dns.Msg).SetRcode(query, dns.RcodeNameError)
+				change(reply)
+				return reply
+			})
+			query := new(dns.Msg).SetQuestion("lookup.example.", dns.TypeA)
+			query.Id = 1234
+			reply, blocked, err := resolver.resolve(context.Background(), query, slog.Default())
+			if err == nil || reply != nil || blocked {
+				t.Fatalf("mismatched reply accepted: reply=%v blocked=%t error=%v", reply, blocked, err)
+			}
+		})
+	}
+}
+
+func TestResolverEchoesOriginalQuestionCase(t *testing.T) {
+	resolver := &Resolver{dnsClient: &mockDNSClient{Handler: func(query *dns.Msg) (*dns.Msg, error) {
+		reply, _ := handlerPass(query)
+		reply.Question[0].Name = "example.com."
+		return reply, nil
+	}}}
+	query := new(dns.Msg).SetQuestion("ExAmple.COM.", dns.TypeA)
+	reply, _, err := resolver.resolve(context.Background(), query, slog.Default())
+	if err != nil || reply.Question[0] != query.Question[0] {
+		t.Fatalf("original question lost: reply=%v error=%v", reply, err)
+	}
+}
+
 func TestResolverDoHPreservesResponse(t *testing.T) {
 	for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeNameError, dns.RcodeServerFailure, dns.RcodeRefused} {
 		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {

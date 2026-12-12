@@ -122,7 +122,11 @@ resolver_unfiltered:
 
 Upstream `addr` must contain a literal IP and a nonzero port. HTTPS connections use this address directly, avoiding a bootstrap dependency on the system resolver.
 
+The proxy checks each upstream reply against the original question, opcode and transaction ID before using it for filtering or caching. DNS names match case-insensitively. DoH replies may use a zero transaction ID.
+
 DNS server cookies are specific to an upstream. Each upstream exchange starts with the client-cookie portion only and can answer one `BADCOOKIE` challenge with that upstream's server cookie. Retries share the original request deadline. DoH response bodies are limited to 65,535 bytes, including streamed responses without a `Content-Length`.
+
+The proxy removes upstream EDNS padding and limits UDP replies to the client's advertised size, with a 512-byte minimum and a 1,232-byte maximum. Clients can retry truncated replies over TCP. If a compressed TCP reply still exceeds 65,535 bytes, the proxy returns SERVFAIL.
 
 ## Development
 
@@ -154,7 +158,9 @@ make build
 
 Deployment is handled via **Ansible**, wrapped by Make commands for convenience. The playbook handles dependencies (`ufw`, `libcap`), optional WireGuard firewall rules, and systemd configuration. DNS client access is enforced by the service's `allowed_clients` setting even if UFW is inactive.
 
-The candidate configuration is checked before changing the running service or system DNS. After activation, the playbook probes actual DNS responses over UDP and TCP. Selecting local system DNS additionally requires a successful probe of `127.0.0.1:53`. A failure restores the previous binary, configuration, unit, resolver file (including symlinks), and service state, and returns a deployment error. If rollback itself fails, the error reports the staging directory containing the recovery files; they are retained for manual recovery.
+The candidate configuration is checked before changing the running service or system DNS. After activation, the playbook probes actual DNS responses over UDP and TCP. Selecting local system DNS additionally requires a successful probe of `127.0.0.1:53`. A failure triggers rollback of the binary, configuration, unit, resolver file (including symlinks), and service state.
+
+On a failed first install, rollback verifies that the service is stopped and disabled before removing its unit. If rollback fails, the error identifies the failed task and the staging directory containing the files for manual recovery.
 
 The checks are also available directly:
 
@@ -227,13 +233,13 @@ This permits **all local unprivileged users** to bind ports 53 and above. Keep a
 
 ```bash
 deploy validate production
-deploy --dry-run release v0.1.0 production
-deploy release v0.1.0 production
+deploy --dry-run release v0.1.1 production
+deploy release v0.1.1 production
 deploy status production
 deploy logs production
 ```
 
-Replace `v0.1.0` with a release tag at the current commit and use a clean, committed checkout. The dry run validates and prints the plan; the actual release may push the Git tag and changes the remote service. The Quadlet health command uses Podman's explicit `CMD` prefix to run `/dns-filter -checkDNS` without a shell and check both DNS transports. Keep its address aligned with `listen_addr` when changing the DNS binding. Process failures trigger a systemd restart; failed releases use deploy's rollback handling.
+Replace `v0.1.1` with a release tag at the current commit and use a clean, committed checkout. The dry run validates and prints the plan; the actual release may push the Git tag and changes the remote service. The Quadlet health command uses Podman's explicit `CMD` prefix to run `/dns-filter -checkDNS` without a shell and check both DNS transports. Keep its address aligned with `listen_addr` when changing the DNS binding. Process failures trigger a systemd restart; failed releases use deploy's rollback handling.
 
 When replacing an existing Ansible installation, prepare the host first and pull the exact `FROM` image from `Containerfile` on the target as the deployment user while the old DNS service is still running. Stop the old **system** service (`sudo systemctl stop dns-filter`) for the cutover, then release the container. If the release fails, restart that old service. After a successful release, disable the old system service to avoid port conflicts after reboot. Container deployments manage their own user service; they do not perform the Ansible playbook's firewall or `/etc/resolv.conf` setup.
 

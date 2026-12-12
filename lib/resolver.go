@@ -144,6 +144,10 @@ func (resolver *Resolver) LoadAndValidate(isTest bool) error {
 }
 
 func (resolver *Resolver) exchange(ctx context.Context, m *dns.Msg, logger *slog.Logger) (*dns.Msg, error) {
+	if len(m.Question) != 1 {
+		return nil, errors.New("expected exactly one DNS question")
+	}
+	question := m.Question[0]
 	var err error
 	var resp *dns.Msg
 
@@ -161,16 +165,32 @@ func (resolver *Resolver) exchange(ctx context.Context, m *dns.Msg, logger *slog
 		}
 	}
 
+	// Validate every exchange, including a BADCOOKIE challenge, before using
+	// any part of the response as a filter verdict or returning it to a client.
+	if resp == nil {
+		return nil, errors.New("resolver returned nil response")
+	}
+	if !resp.Response || resp.Opcode != m.Opcode || resp.Id != m.Id || len(resp.Question) != 1 {
+		return nil, errors.New("resolver response does not match request")
+	}
+	if !sameQuestion(resp.Question[0], question) {
+		return nil, errors.New("resolver returned a different DNS question")
+	}
+	if resp.Question[0].Name != question.Name && resp.IsTsig() == nil {
+		resp.Question[0] = question // Echo the client's original casing.
+	}
 	return resp, nil
+}
+
+func sameQuestion(a, b dns.Question) bool {
+	return a.Qtype == b.Qtype && a.Qclass == b.Qclass &&
+		(a.Name == b.Name || dns.CanonicalName(a.Name) == dns.CanonicalName(b.Name))
 }
 
 func (resolver *Resolver) resolve(ctx context.Context, m *dns.Msg, logger *slog.Logger) (*dns.Msg, bool, error) {
 	resp, err := resolver.exchangeWithCookies(ctx, m, logger)
 	if err != nil {
 		return nil, false, err
-	}
-	if resp == nil {
-		return nil, false, errors.New("resolver returned nil response")
 	}
 	normalizeNegativeTTL(resp)
 
@@ -259,9 +279,10 @@ func (resolver *Resolver) makeHTTPSRequest(ctx context.Context, reqMsg *dns.Msg,
 		}
 		ageResponseTTL(respMsg, age)
 	}
-	// The upstream response already contains its status and flags. Only restore
-	// the transaction ID, which a DoH server may replace with zero.
-	respMsg.Id = reqMsg.Id
+	// DoH servers may use zero in place of the original transaction ID.
+	if respMsg.Id == 0 {
+		respMsg.Id = reqMsg.Id
+	}
 
 	return respMsg, nil
 }

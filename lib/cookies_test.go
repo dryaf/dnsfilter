@@ -66,7 +66,7 @@ func TestCookiesStayScopedToRealUDPUpstreams(t *testing.T) {
 }
 
 func TestCookieChallengeValidationAndRetryLimit(t *testing.T) {
-	for _, mode := range []string{"valid", "missing", "wrong client", "short", "repeated", "cancelled"} {
+	for _, mode := range []string{"valid", "missing", "wrong client", "wrong question", "short", "repeated", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			const original = "1234567890abcdefaaaaaaaaaaaaaaaa"
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -134,6 +134,8 @@ func cookieChallengeClient(t *testing.T, mode, original string, cancel context.C
 		switch mode {
 		case "wrong client":
 			value = "ffffffffffffffffbbbbbbbbbbbbbbbb"
+		case "wrong question":
+			reply.Question[0].Name = "unrelated.example."
 		case "short":
 			value = original[:16]
 		case "cancelled":

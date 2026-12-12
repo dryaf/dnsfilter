@@ -220,7 +220,10 @@
       rescue:
         - name: Report incomplete rollback and preserve recovery files
           fail:
-            msg: "Deployment failed and rollback was incomplete. Recovery files remain in {{ deployment_stage.path }}. Original error: {{ deployment_failure }}"
+            msg: >-
+              Deployment failed and rollback was incomplete. Recovery files remain in {{ deployment_stage.path }}.
+              Rollback failed at {{ ansible_failed_task.name }}.
+              Original error: {{ deployment_failure }}
 
     - name: Report rejected deployment
       fail:

@@ -195,12 +195,15 @@ state_path.write_text(json.dumps(state))
         self.assert_restored()
         self.assertIn("Previous deployment restored.", self.output)
 
-    def test_failed_first_install_removes_new_files(self):
+    def prepare_first_install(self):
         self.variables["deployment_components"] = ["binary", "config", "dns"]
-        self.write_binary(self.candidate_binary, True)
         for path in [self.binary_path, self.config, self.unit]:
             path.unlink()
         self.change_state(running=False, enabled=False)
+
+    def test_failed_first_install_removes_new_files(self):
+        self.prepare_first_install()
+        self.write_binary(self.candidate_binary, True)
         self.assertNotEqual(self.deploy(), 0, self.output)
         for path in [self.binary_path, self.config, self.unit]:
             self.assertFalse(path.exists(), self.output)
@@ -208,6 +211,43 @@ state_path.write_text(json.dumps(state))
         self.assertFalse(self.state["running"])
         self.assertFalse(self.state["enabled"])
         self.assertIn("Previous deployment restored.", self.output)
+
+    def check_incomplete_first_install(self, **failure):
+        self.prepare_first_install()
+        self.variables["use_local_dns"] = True
+        self.change_state(fail_probe_address="127.0.0.1:53", **failure)
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("Deployment failed and rollback was incomplete.", self.output)
+        self.assertNotIn("Previous deployment restored.", self.output)
+        self.assertTrue(self.unit.exists(), self.output)
+        self.assertTrue(self.resolver.is_symlink())
+        self.assertEqual(len(list(self.work.glob(".dnsfilter-deploy-*/previous-resolver"))), 1)
+
+    def test_failed_first_install_stop_error_retains_recovery_files(self):
+        self.check_incomplete_first_install(fail_stop=True)
+        self.assertTrue(self.state["running"])
+
+    def test_failed_first_install_checks_service_stopped(self):
+        self.check_incomplete_first_install(stay_running=True)
+        self.assertTrue(self.state["running"])
+
+    def test_failed_first_install_checks_for_lingering_process(self):
+        self.write_binary(self.candidate_binary, True)
+        self.check_incomplete_first_install(stay_running=True)
+        self.assertFalse(self.state["healthy"])
+        self.assertTrue(self.state["running"])
+
+    def test_failed_first_install_checks_service_disabled(self):
+        self.check_incomplete_first_install(stay_enabled=True)
+        self.assertTrue(self.state["enabled"])
+
+    def test_rollback_restores_previously_stopped_service(self):
+        self.change_state(running=False, enabled=False)
+        self.candidate_config.write_text(VALID_CONFIG + "# runtime-fail\n")
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("Previous deployment restored.", self.output)
+        self.assertFalse(self.state["running"])
+        self.assertFalse(self.state["enabled"])
 
     def test_incomplete_rollback_retains_recovery_files(self):
         self.candidate_config.write_text(VALID_CONFIG + "# runtime-fail\n")

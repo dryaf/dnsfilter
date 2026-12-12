@@ -61,7 +61,7 @@ func TestAdsOutageIndependentOfCompletionOrder(t *testing.T) {
 }
 
 func TestAdsFailuresDoNotCacheUncheckedAnswers(t *testing.T) {
-	for _, failure := range []string{"network", "SERVFAIL", "REFUSED", "truncated", "panic", "nil response"} {
+	for _, failure := range []string{"network", "SERVFAIL", "REFUSED", "truncated", "panic", "nil response", "wrong question"} {
 		t.Run(failure, func(t *testing.T) {
 			var calls atomic.Int32
 			ads := &mockDNSClient{Handler: func(query *dns.Msg) (*dns.Msg, error) {
@@ -75,6 +75,10 @@ func TestAdsFailuresDoNotCacheUncheckedAnswers(t *testing.T) {
 					panic("ads panic")
 				case "nil response":
 					return nil, nil
+				case "wrong question":
+					reply, _ := handlerPass(query)
+					reply.Question[0].Name = "unrelated.example."
+					return reply, nil
 				case "truncated":
 					reply := new(dns.Msg).SetReply(query)
 					reply.Truncated = true

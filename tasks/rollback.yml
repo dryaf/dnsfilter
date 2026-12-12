@@ -5,7 +5,19 @@
     state: stopped
     enabled: "{{ deployment_previous_service.status | default('disabled') == 'enabled' }}"
   when: deployment_activation_attempted | bool
-  ignore_errors: yes
+
+# On a first install there will be no unit to inspect after file removal.
+# Query systemd again because the stop task reports the pre-stop status.
+- name: Verify new service is stopped and disabled before removing its unit
+  systemd:
+    name: "{{ service_name }}"
+  register: deployment_stopped_status
+  failed_when: >-
+    deployment_stopped_status.status.ActiveState | default('') not in ['inactive', 'failed']
+    or deployment_stopped_status.status.MainPID | default('0') | string != '0'
+    or deployment_stopped_status.status.UnitFileState | default('') != 'disabled'
+  when: deployment_activation_attempted and deployment_previous_service | length == 0
+  changed_when: false
 
 - name: Prepare previous files alongside their destinations
   command:
@@ -66,12 +78,18 @@
   when: deployment_activation_attempted and deployment_previous_service.state | default('') == 'running'
   changed_when: false
 
-- name: Verify restored service is active
+- name: Verify restored service state and startup setting
   systemd:
     name: "{{ service_name }}"
   register: deployment_restored_status
   failed_when: >-
-    deployment_restored_status.status.ActiveState | default('') != 'active'
-    or deployment_restored_status.status.SubState | default('') != 'running'
-  when: deployment_activation_attempted and deployment_previous_service.state | default('') == 'running'
+    (deployment_previous_service.state == 'running' and
+      (deployment_restored_status.status.ActiveState | default('') != 'active'
+       or deployment_restored_status.status.SubState | default('') != 'running'))
+    or (deployment_previous_service.state != 'running' and
+      (deployment_restored_status.status.ActiveState | default('') not in ['inactive', 'failed']
+       or deployment_restored_status.status.MainPID | default('0') | string != '0'))
+    or (deployment_previous_service.status | default('') in ['enabled', 'disabled'] and
+      deployment_restored_status.status.UnitFileState | default('') != deployment_previous_service.status)
+  when: deployment_activation_attempted and deployment_previous_service | length > 0
   changed_when: false

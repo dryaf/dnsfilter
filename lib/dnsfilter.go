@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -353,13 +354,18 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 // writeDNSResponse applies the current client's EDNS and transport limits to
 // both fresh and cached answers. The cache owns a separate, complete copy.
 func writeDNSResponse(w dns.ResponseWriter, request, response *dns.Msg) error {
+	_, tcp := w.RemoteAddr().(*net.TCPAddr)
 	size := dns.MinMsgSize
 	if opt := request.IsEdns0(); opt != nil {
 		size = min(maxUDPPayloadSize, max(dns.MinMsgSize, int(opt.UDPSize())))
-		if response.IsEdns0() == nil {
+		if upstream := response.IsEdns0(); upstream == nil {
 			response.SetEdns0(maxUDPPayloadSize, opt.Do())
-		} else {
-			response.IsEdns0().SetUDPSize(maxUDPPayloadSize)
+		} else if response.IsTsig() == nil {
+			upstream.SetUDPSize(maxUDPPayloadSize)
+			// Padding belongs to the upstream hop. Truncate retains the entire OPT.
+			upstream.Option = slices.DeleteFunc(upstream.Option, func(option dns.EDNS0) bool {
+				return option.Option() == dns.EDNS0PADDING
+			})
 		}
 	} else {
 		// An OPT record describes this exchange, not a previous upstream one.
@@ -374,8 +380,24 @@ func writeDNSResponse(w dns.ResponseWriter, request, response *dns.Msg) error {
 			response = new(dns.Msg).SetRcode(request, dns.RcodeServerFailure)
 		}
 	}
-	if _, tcp := w.RemoteAddr().(*net.TCPAddr); !tcp {
+	if tcp {
+		size = dns.MaxMsgSize
+		response.Compress = response.IsTsig() == nil
+	} else {
 		response.Truncate(size)
+	}
+	// Len accounts for the selected wire compression. An oversized OPT can
+	// survive UDP truncation, and a repacked TCP message can exceed 65535.
+	if response.Len() > size {
+		if tcp {
+			response = new(dns.Msg).SetRcode(request, dns.RcodeServerFailure)
+		} else {
+			response = new(dns.Msg).SetRcode(request, response.Rcode)
+			response.Truncated = true
+		}
+		if opt := request.IsEdns0(); opt != nil {
+			response.SetEdns0(maxUDPPayloadSize, opt.Do())
+		}
 	}
 	return w.WriteMsg(response)
 }

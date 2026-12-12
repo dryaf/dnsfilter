@@ -15,11 +15,13 @@ class ActionModule(ActionBase):
         if args.get("name"):
             if args["name"] != task_vars["service_name"]:
                 return {"failed": True, "msg": "unexpected service in isolated test"}
-            if "enabled" in args:
-                state["enabled"] = args["enabled"]
             action = args.get("state")
+            if action == "stopped" and state.get("fail_stop"):
+                return {"failed": True, "msg": "injected service stop failure"}
+            if "enabled" in args and not (action == "stopped" and state.get("stay_enabled")):
+                state["enabled"] = args["enabled"]
             if action == "stopped":
-                state["running"] = False
+                state["running"] = state.get("stay_running", False)
             elif action == "restarted" or (action == "started" and not state["running"]):
                 if state.get("fail_rollback") and state["starts"] > 0:
                     path.write_text(json.dumps(state))
@@ -30,7 +32,12 @@ class ActionModule(ActionBase):
                 result = subprocess.run([task_vars["target_bin"], "-test-start"], check=False)
                 return {"changed": True, "failed": result.returncode != 0}
         path.write_text(json.dumps(state))
+        active, sub = "inactive", "dead"
+        if state["running"]:
+            active, sub = ("active", "running") if state["healthy"] else ("failed", "failed")
         return {"changed": True, "status": {
-            "ActiveState": "active" if state["running"] and state["healthy"] else "failed",
-            "SubState": "running" if state["running"] and state["healthy"] else "failed",
+            "ActiveState": active,
+            "SubState": sub,
+            "MainPID": "1234" if state["running"] else "0",
+            "UnitFileState": "enabled" if state["enabled"] else "disabled",
         }}
