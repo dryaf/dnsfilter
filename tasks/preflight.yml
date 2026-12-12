@@ -46,6 +46,7 @@
   command:
     argv: >-
       {{ [deployment_validator, '-checkGateway', '-configFile', deployment_stage.path + '/config.yml']
+         + (['-peer', guided_peer] if guided_peer | default('') else [])
          + (['-wg'] if wg_enabled | bool else [])
          + (['-localDNS'] if 'dns' in deployment_components and use_local_dns | bool else []) }}
   changed_when: false
@@ -78,6 +79,43 @@
     argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'check'] + deployment_web }}"
   when: deployment_web | length > 0
   changed_when: false
+
+- name: Compare guided installation with the reviewed inputs
+  when: deployment_guided | default(false) | bool
+  block:
+    - name: Require a complete guided deployment and explicit review
+      assert:
+        that:
+          - "'binary' in deployment_components and 'config' in deployment_components"
+          - deployment_preflight_only | default(false) | bool or guided_approval is match('^[a-f0-9]{64}$')
+          - wg_enabled | bool and use_local_dns | bool
+
+    - name: Stage the recovery and review helper
+      copy:
+        src: "{{ playbook_dir }}/tasks/gateway.py"
+        dest: "{{ deployment_stage.path }}/gateway.py"
+        mode: "0600"
+
+    - name: Render the exact service unit for comparison
+      template:
+        src: "{{ playbook_dir }}/templates/dns-filter.service.j2"
+        dest: "{{ deployment_stage.path }}/unit"
+        mode: "0600"
+
+    - name: Check host identity, live state, storage budget and candidate checksums
+      command:
+        argv: [python3, "{{ deployment_stage.path }}/gateway.py", review, "{{ guided_identity }}", "{{ guided_config_hash }}", "{{ guided_approval | default('review') }}", "{{ 'yes' if guided_upgrade | bool else 'no' }}"]
+      register: guided_result
+      changed_when: false
+
+    - name: Return the approval digest to private controller staging
+      delegate_to: localhost
+      become: false
+      copy:
+        content: "{{ guided_result.stdout }}"
+        dest: "{{ guided_review_file }}"
+        mode: "0600"
+      when: deployment_preflight_only | default(false) | bool
 
 - name: Confirm successful preflight
   debug:

@@ -82,7 +82,7 @@ func (s *Store) Flush(ctx context.Context, events []Event, now time.Time) error 
 			hours[bucket{e.At - e.At%3600, e.Outcome, e.Source}]++
 		}
 	}
-	return s.Write(ctx, func(tx *sql.Tx) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
 		for k, n := range hours {
 			if k.hour <= now.Add(-s.retention.Statistics).Unix() {
 				continue
@@ -101,7 +101,7 @@ func (s *Store) Flush(ctx context.Context, events []Event, now time.Time) error 
 			}
 		}
 		return nil
-	})
+	}, false)
 }
 
 func (s *Store) observe(ctx context.Context, tx *sql.Tx, e Event, now time.Time) error {

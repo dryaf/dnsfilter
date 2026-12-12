@@ -3,6 +3,7 @@ package lib
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -35,8 +36,9 @@ type DecisionMetrics struct {
 }
 
 type accounting struct {
-	mu     sync.Mutex
-	totals DecisionMetrics
+	lastDrop atomic.Int64
+	mu       sync.Mutex
+	totals   DecisionMetrics
 }
 
 func (a *accounting) metrics() DecisionMetrics {
@@ -137,6 +139,7 @@ func (c *collector) submit(q dns.Question, result resolution, at time.Time) {
 	default:
 		c.metrics.mu.Lock()
 		c.metrics.totals.QueueDrops++
+		c.metrics.lastDrop.Store(at.Unix())
 		c.metrics.mu.Unlock()
 	}
 }
@@ -153,6 +156,7 @@ func (c *collector) run(ctx context.Context, interval time.Duration) {
 		if err := c.store.Flush(ctx, batch, c.now()); err != nil {
 			c.metrics.mu.Lock()
 			c.metrics.totals.FlushErrors++
+			c.metrics.lastDrop.Store(c.now().Unix())
 			c.metrics.totals.WriteDrops += uint64(len(batch))
 			c.metrics.mu.Unlock()
 		}

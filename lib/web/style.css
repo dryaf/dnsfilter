@@ -184,3 +184,9 @@ details pre { max-height: 22rem; overflow: auto; padding: 12px; background: #f3f
   .stats.impact div { padding: 10px 6px; font-size: 12px; text-align: center; overflow-wrap: anywhere }
   .stats.impact strong { font-size: 24px }
 }
+
+.severity-Disabled, .severity-Unknown { background: #e8eef4; color: #41576c }
+.severity-Warning { background: #fff1d7; color: #78440a }
+.severity-Critical { background: #ffebea; color: #982321 }
+#health summary { padding: 4px 0; overflow-wrap: anywhere }
+#health details + details { border-top: 1px solid var(--edge); padding-top: 10px }

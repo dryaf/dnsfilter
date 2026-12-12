@@ -14,7 +14,9 @@ import (
 )
 
 // Run migrations, preset seeding and policy compilation on a disposable copy.
-func preflightPolicy(cfg *lib.Config) (err error) {
+func preflightPolicy(cfg *lib.Config) error { return inspectPolicy(cfg, nil) }
+
+func inspectPolicy(cfg *lib.Config, observe func([]policy.Source)) (err error) {
 	ctx := context.Background()
 	dir, err := os.MkdirTemp("", "dnsfilter-check-*")
 	if err != nil {
@@ -30,7 +32,10 @@ func preflightPolicy(cfg *lib.Config) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
-	_, err = cfg.LoadPolicy(ctx, store)
+	m, err := cfg.LoadPolicy(ctx, store)
+	if err == nil && observe != nil {
+		observe(m.Sources())
+	}
 	return err
 }
 

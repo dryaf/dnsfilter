@@ -18,17 +18,23 @@
 {{if .Preview}}{{template "preview" .}}
 {{else if eq .Tab "/profiles"}}{{template "profiles" .}}
 {{else if eq .Tab "/rules"}}{{template "rules" .}}
+{{else if eq .Tab "/observations"}}{{template "observations" .}}
 {{else if eq .Tab "/diagnostics"}}{{template "diagnostics" .}}
 {{else if eq .Tab "/lists"}}{{template "lists" .}}
 {{else}}{{template "overview" .}}{{end}}
 </main></body></html>{{end}}
 
 {{define "overview"}}<div class="heading"><div><h1>Gateway overview</h1><p>Since startup · {{.Mode}} mode · Policy revision {{.Revision}}</p></div><a href="/admin" class="button">Refresh</a></div>
+{{with .Health}}{{with index . 0}}
+<section><h2>Operational checks</h2>
+{{if or (eq .Severity "Warning") (eq .Severity "Critical")}}<p>{{template "severity" .}} <b>{{.Capability}}</b> · {{.Consequence}}</p><p>{{.Action}}</p>
+{{else if eq .Severity "Unknown"}}<p>Some checks have no recent evidence.</p>{{else}}<p>No current warnings in runtime checks.</p>{{end}}
+<a href="/admin/diagnostics#health">Review all checks</a></section>{{end}}{{end}}
 <div class="stats"><div>DNS requests<strong>{{.Stats.Admitted}}</strong></div><div>Confirmed blocks<strong class="teal">{{.Stats.Confirmed}}</strong></div>
 <div>Inferred blocks<strong>{{.Stats.Inferred}}</strong></div><div>Active dashboard peers<strong>{{.Clients}}</strong></div></div>
 <section><h2>Service health</h2><p>{{.CacheHits}} cache hits ({{printf "%.1f" .CacheRate}}%) · {{.Stats.Failures}} resolution failures · {{printf "%.1f" .Stats.Percentage}}% confirmed blocks</p>
 <p>SQLite schema {{.Database.SchemaVersion}} · {{.Database.WriteFailures}} write failures · {{.Database.MaintenanceFailures}} maintenance failures</p></section>
-<section><h2>List freshness</h2>{{range .Sources}}<p><b>{{.Name}}</b> · {{template "scope" .}} · {{if .Stale}}Needs update{{else}}Current{{end}} · Last success {{stamp .Success}}</p>{{else}}<p>No sources configured.</p>{{end}}</section>
+<section><h2>List freshness</h2>{{range .Sources}}<p><b>{{.Name}}</b> · {{template "scope" .}} · {{if not .Enabled}}Disabled{{else if .Stale}}Needs update{{else}}Current{{end}} · Last success {{stamp .Success}}</p>{{else}}<p>No sources configured.</p>{{end}}</section>
 {{if .Hours}}<section><h2>Hourly statistics</h2><p>Most recent {{.HistoryRows}} aggregate rows, including the current hour.</p>
 <div class="scroll"><table><thead><tr><th>Hour</th><th>Outcome</th><th>Source</th><th>Count</th></tr></thead>
 <tbody>{{range .Hours}}<tr><td>{{stamp .Start}}</td><td>{{.Outcome}}</td><td>{{.Label}}</td><td>{{.Count}}</td></tr>{{end}}</tbody></table></div></section>{{end}}{{end}}
@@ -80,14 +86,26 @@
 <div><b>{{.Domain}}</b> · {{.Action}} · {{.Scope}}{{if .Expires}} · Until {{stamp .Expires}}{{end}}</div><button name="action" value="revoke" class="secondary">Revoke</button></form>{{else}}<p>No active rules.</p>{{end}}</section>{{end}}
 
 {{define "diagnostics"}}<div class="heading"><div><h1>Diagnostics</h1><p>Service state and aggregate evidence</p></div></div>
+<section id="health"><h2>Operational checks</h2><p>Runtime evidence only. Run <code>make doctor</code> for files and service status.</p>
+{{range .Health}}<details {{if or (eq .Severity "Critical") (eq .Severity "Warning")}}open{{end}}>
+<summary>{{template "severity" .}} {{.Capability}}</summary>
+<p>{{.Consequence}}</p>{{if or (eq .Severity "Critical") (eq .Severity "Warning") (eq .Severity "Unknown")}}<p>{{.Action}} {{.Verify}}</p>{{end}}
+<p><code>{{.Code}}</code> · {{stamp .Observed}}</p></details>{{end}}</section>
 {{template "diagnose" .}}
 <section><h2>Resolvers</h2>{{range $name,$r:=.Resolvers}}<p><b>{{$name}}</b> · {{$r.Protocol}} · {{$r.State}} · {{stamp $r.Checked}}</p>{{end}}</section>
 <section><h2>Storage and updates</h2><p>Last successful maintenance {{stamp .Database.LastMaintenance}} · {{.Database.FreeBytes}} bytes free</p>
 <p>{{.Stats.QueueDrops}} queue drops · {{.Stats.WriteDrops}} dropped writes · {{.Stats.FlushErrors}} flush errors</p>
-{{range .Sources}}{{if .LastError}}<p><b>{{.Name}}</b> · {{.LastError}}</p>{{end}}{{end}}</section>
+<p><a href="/admin/lists">Review list updates</a></p></section>
 <section><h2>Upstream observations</h2>{{if .ObservationMode}}
-{{range .Observations}}<p><b>{{.Domain}}</b> · {{.Label}} · EDE {{.EDE}} · {{.Count}} observations · Last seen {{stamp .Last}}</p>{{else}}<p>No retained evidence.</p>{{end}}
+<p>Retained observations can reveal sensitive domains. Open them privately.</p>
+<form action="/admin/observations" method="post">{{template "fields" .}}<button class="secondary">View retained observations</button></form>
 {{else}}<p>Collection is disabled.</p>{{end}}</section>
 <section><h2>Display preferences</h2><form class="row" action="/admin/edit" method="post">{{template "fields" .}}
 <label>History rows<select name="rows"><option {{if eq .HistoryRows 10}}selected{{end}}>10</option><option {{if eq .HistoryRows 25}}selected{{end}}>25</option><option {{if eq .HistoryRows 50}}selected{{end}}>50</option></select></label>
 <button name="action" value="history">Save preference</button></form></section>{{end}}
+
+
+{{define "observations"}}<section><h1>Retained upstream observations</h1>
+{{range .Observations}}<p><b>{{.Domain}}</b> · {{.Label}} · EDE {{.EDE}} · {{.Count}} observations · Last seen {{stamp .Last}}</p>{{else}}<p>No retained evidence.</p>{{end}}
+<p><a href="/admin/diagnostics">Back to diagnostics</a></p></section>{{end}}
+{{define "severity"}}<span class="tag severity-{{.Severity}}">{{.Severity}}</span>{{end}}

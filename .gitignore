@@ -37,6 +37,7 @@ __pycache__/
 /build/
 /deploy.yaml
 /config.local.yml
+/config.local.*.yml
 /.setup-wg-*
 
 # Local SQLite state and offline snapshots

@@ -5,8 +5,10 @@ ifneq (,$(wildcard ./.env))
 endif
 
 # Extract User and Host from SSH_HOST (format: user@host) for Ansible
-SSH_USER := $(shell echo $(SSH_HOST) | cut -d@ -f1)
-SSH_HOSTNAME := $(shell echo $(SSH_HOST) | cut -d@ -f2)
+SSH_USER := $(firstword $(subst @, ,$(SSH_HOST)))
+SSH_HOSTNAME := $(word 2,$(subst @, ,$(SSH_HOST)))
+SETUP_CONFIG := $(DNSFILTER_CONFIG)
+export SSH_HOST SSH_PORT SETUP_MODE SETUP_CONFIG CONFIG_SOURCE WG_ADDRESS PROBE JSON RECOVERY_SET
 
 # Default to "no" for WireGuard requirement. Use 'make deploy WG=yes' to enable.
 WG ?= no
@@ -33,7 +35,7 @@ CONTAINER_ENGINE ?= podman
 CONTAINER_IMAGE ?= localhost/dnsfilter:local
 CONTAINER_ARCH ?= $(shell go env GOHOSTARCH)
 
-.PHONY: setup-wg check preflight deps help lint format test test-deploy build container-binary container-build logs deploy deploy-config
+.PHONY: setup doctor recover setup-wg check preflight deps help lint format test test-deploy build container-binary container-build logs deploy deploy-config
 
 help:
 	@echo "Available commands:"
@@ -43,6 +45,9 @@ help:
 	@echo "  test-deploy   - Test deployment recovery locally (requires Ansible)"
 	@echo "  build         - Build binary locally (for verification)"
 	@echo "  container-build - Build a local Podman/Docker image"
+	@echo "  setup         - Guide a WireGuard installation or upgrade"
+	@echo "  doctor        - Read gateway health (JSON=yes or PROBE=yes optional)"
+	@echo "  recover       - Diagnose and review retained recovery sets over SSH"
 	@echo "  setup-wg      - Create config.local.yml (set WG_NETWORK to your peer CIDR)"
 	@echo "  check         - Review YAML locally (WG=yes and PEER=10.99.0.2 optional)"
 	@echo "  preflight     - Check the candidate on the gateway without activating it"
@@ -67,6 +72,7 @@ test:
 
 test-deploy:
 	python3 tests/deployment_test.py
+	python3 tests/operations_test.py
 
 # Build the Linux binary (Local Verification)
 build:
@@ -85,6 +91,9 @@ container-build: container-binary
 logs:
 	@echo "Streaming service logs from $(SSH_HOST)..."
 	ssh -p $(SSH_PORT) $(SSH_HOST) "journalctl -f -u dns-filter"
+
+setup doctor recover:
+	@python3 tasks/controller.py $@
 
 setup-wg:
 	@go run ./cmd/setup-wg

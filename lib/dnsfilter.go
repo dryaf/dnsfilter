@@ -3,6 +3,7 @@ package lib
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ type Proxy interface {
 var _ Proxy = (*DNSFilter)(nil)
 
 type DNSFilter struct {
+	adminLeaf *x509.Certificate
 	Config    *Config
 	Cache     *DNSCache
 	stats     *Stats
@@ -70,6 +72,17 @@ func (p *DNSFilter) metricsHandler(store *storage.Store) http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 	})
+	if p.Config != nil && loopbackMetrics(p.Config.MetricsAddr) {
+		mux.HandleFunc("GET /diagnostics", func(w http.ResponseWriter, r *http.Request) {
+			if !loopbackMetrics(r.RemoteAddr) {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(p.runtimeReport(store))
+		})
+	}
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		result := struct {

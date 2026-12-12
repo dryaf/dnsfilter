@@ -30,7 +30,26 @@
   become_user: "{{ service_user }}"
   command:
     argv: ["{{ target_bin }}", -configFile, "{{ target_config }}", -restoreDatabase, "{{ deployment_database_backup }}"]
-  when: deployment_database_backup | length > 0
+  when: deployment_candidate_attempted and deployment_database_backup | length > 0
+
+- name: Preserve SQLite first created by the failed guided activation
+  when:
+    - deployment_guided | default(false) | bool
+    - deployment_candidate_attempted
+    - deployment_database_file.stat.exists is defined
+    - not deployment_database_file.stat.exists
+    - deployment_database_backup | length == 0
+  block:
+    - name: Move the new database aside under the exclusive writer lock
+      command:
+        argv: [python3, "{{ deployment_stage.path }}/gateway.py", preserve-new-database]
+      register: guided_displaced
+      changed_when: (guided_displaced.stdout | from_json) | length > 0
+
+    - name: Report the displaced database outside rotating recovery sets
+      debug:
+        msg: "Preserved {{ guided_displaced.stdout | from_json }}"
+      when: guided_displaced.changed
 
 - name: Prepare previous files alongside their destinations
   command:

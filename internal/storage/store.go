@@ -22,13 +22,15 @@ import (
 
 // Store holds the gateway's exclusive ownership lock until SQLite closes.
 type Store struct {
-	retention  Retention
-	purgeEpoch atomic.Uint64
-	db         *sql.DB
-	lock       *os.File
-	path       string
-	failures   atomic.Uint64
-	status     atomic.Pointer[Metrics]
+	retention              Retention
+	purgeEpoch             atomic.Uint64
+	db                     *sql.DB
+	lock                   *os.File
+	path                   string
+	failures               atomic.Uint64
+	lastWriteFailure       atomic.Int64
+	lastMaintenanceFailure atomic.Int64
+	status                 atomic.Pointer[Metrics]
 }
 
 // Metrics is a point-in-time sample. Reading it never queries SQLite.
@@ -204,11 +206,23 @@ func (s *Store) upgrade(ctx context.Context, target int, files fs.FS) error {
 	return s.sample()
 }
 
+// LastFailures returns bounded recent event timestamps without accessing SQLite.
+func (s *Store) LastFailures() (int64, int64) {
+	return s.lastWriteFailure.Load(), s.lastMaintenanceFailure.Load()
+}
+
 // Write serializes a short write transaction. Never call it in a DNS handler.
-func (s *Store) Write(ctx context.Context, apply func(*sql.Tx) error) (err error) {
+func (s *Store) Write(ctx context.Context, apply func(*sql.Tx) error) error {
+	return s.write(ctx, apply, true)
+}
+
+func (s *Store) write(ctx context.Context, apply func(*sql.Tx) error, policy bool) (err error) {
 	defer func() {
 		if err != nil && ctx.Err() == nil {
 			s.failures.Add(1)
+			if policy {
+				s.lastWriteFailure.Store(time.Now().Unix())
+			}
 		}
 	}()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -247,24 +261,35 @@ func (s *Store) sample() error {
 	if old := s.status.Load(); old != nil {
 		m = *old
 	}
-	info, err := os.Stat(s.path)
+	disk, err := DiskUsage(s.path)
 	if err != nil {
 		return err
+	}
+	m.SizeBytes, m.WALBytes, m.FreeBytes = disk.SizeBytes, disk.WALBytes, disk.FreeBytes
+	s.status.Store(&m)
+	return nil
+}
+
+// DiskUsage samples file sizes and available space without opening SQLite.
+func DiskUsage(path string) (Metrics, error) {
+	var m Metrics
+	info, err := os.Stat(path)
+	if err != nil {
+		return Metrics{}, err
 	}
 	m.SizeBytes = info.Size()
 	m.WALBytes = 0
-	wal, err := os.Stat(s.path + "-wal")
+	wal, err := os.Stat(path + "-wal")
 	if err == nil {
 		m.WALBytes = wal.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return Metrics{}, err
 	}
-	m.FreeBytes, err = freeSpace(filepath.Dir(s.path))
+	m.FreeBytes, err = freeSpace(filepath.Dir(path))
 	if err != nil {
-		return err
+		return Metrics{}, err
 	}
-	s.status.Store(&m)
-	return nil
+	return m, nil
 }
 
 // Maintain runs until cancellation. A failed checkpoint is retried on the
@@ -304,6 +329,7 @@ func (s *Store) checkpoint(ctx context.Context) error {
 	m := s.Metrics()
 	if err != nil {
 		m.MaintenanceFailures++
+		s.lastMaintenanceFailure.Store(time.Now().Unix())
 	} else {
 		m.LastMaintenance = time.Now().Unix()
 	}

@@ -196,7 +196,7 @@ func (d *dashboard) adminPost(w http.ResponseWriter, r *http.Request, s session,
 		d.auth.logout(w, r, id)
 	case "/admin/profiles":
 		d.editProfiles(w, r, s)
-	case "/admin/diagnose", "/admin/rules":
+	case "/admin/diagnose", "/admin/rules", "/admin/observations":
 		d.adminView(w, r, s)
 	case "/admin/edit":
 		d.edit(w, r, s, id)

@@ -4,6 +4,7 @@ Service management and readiness outcomes are simulated. Configuration validatio
 uses the real Go binary. Host-only ownership/capability operations are adapted for
 an unprivileged local run; no system files or real services are changed.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -115,13 +116,16 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 state_path = Path({str(self.state_path)!r})
 state = json.loads(state_path.read_text())
-if any(flag in sys.argv for flag in ['-checkConfig', '-checkGateway', '-checkDatabase', '-backupDatabase', '-restoreDatabase']):
+if any(flag in sys.argv for flag in ['-checkConfig', '-checkPolicy', '-checkGateway', '-checkDatabase', '-backupDatabase', '-restoreDatabase']):
     os.execv({str(self.binary)!r}, [{str(self.binary)!r}] + sys.argv[1:])
 elif sys.argv[1] == '-test-start':
     state['healthy'] = not {broken!r} and '# runtime-fail' not in Path(state['config']).read_text()
+    if {broken!r} and state.get("first_database"):
+        subprocess.run([{str(self.binary)!r}, "-configFile", state["config"], "-offline", "-admin", "list"], check=True)
     if {broken!r} and state.get('database'):
         with sqlite3.connect(state['database']) as db:
             db.execute("UPDATE fixture SET value = 'failed candidate'")
@@ -178,6 +182,102 @@ state_path.write_text(json.dumps(state))
         self.assertEqual(self.resolver.read_text(), "nameserver 8.8.8.8\n")
         self.assertTrue(self.state["running"], self.output)
         self.assertTrue(self.state["healthy"], self.output)
+
+    def guided_fixture(self):
+        self.config.write_text(WG_CONFIG)
+        self.candidate_config.write_text(WG_CONFIG + "# upgrade\n")
+        self.review_path = self.work / "review.json"
+        self.variables.update(deployment_components=["binary", "config", "dns"], wg_enabled=True,
+                              use_local_dns=True, deployment_guided=True, guided_upgrade=True,
+                              deployment_preflight_only=True, guided_identity="isolated",
+                              guided_config_hash=hashlib.sha256(self.candidate_config.read_bytes()).hexdigest(),
+                              guided_review_file=str(self.review_path))
+        helper = (ROOT / "tasks/gateway.py").read_text()
+        adapters = f"""
+BIN, CONFIG, UNIT, RESOLVER, SETS = map(Path, {list(map(str, [self.binary_path, self.config, self.unit, self.resolver, self.work / 'sets']))!r})
+DATABASE = Path({str(self.database)!r})
+FILES = {{"binary": BIN, "config": CONFIG, "unit": UNIT}}
+USER = {self.variables["service_user"]!r}
+def facts():
+    return dict(binary=BIN.exists(), unit=UNIT.exists(), config=CONFIG.exists(), service="active" if BIN.exists() else "inactive", identity="isolated", database=DATABASE.exists())
+def as_service(binary, config, *args):
+    return command(binary, "-configFile", config, *args)
+"""
+        (self.work / "tasks/gateway.py").write_text(helper.replace('if __name__ == "__main__":', adapters+'\nif __name__ == "__main__":'))
+
+    def test_guided_fresh_installation(self):
+        self.guided_fixture()
+        for path in (self.config, self.binary_path, self.unit):
+            path.unlink()
+        self.change_state(running=False, enabled=False, absent=True)
+        self.variables.update(guided_upgrade=False)
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertFalse(self.binary_path.exists())
+        review = json.loads(self.review_path.read_text())
+        self.variables.update(deployment_preflight_only=False, guided_approval=review["token"])
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertTrue(self.state["running"])
+        self.assertFalse((self.work / "sets").exists())
+
+    def test_guided_failed_activation_keeps_pending_set(self):
+        self.guided_fixture()
+        self.write_binary(self.candidate_binary, True)
+        self.assertEqual(self.deploy(), 0, self.output)
+        review = json.loads(self.review_path.read_text())
+        self.variables.update(deployment_preflight_only=False, guided_approval=review["token"])
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("Previous deployment restored", self.output)
+        pending, = (self.work / "sets").iterdir()
+        self.assertTrue(pending.name.startswith("pending-"))
+        self.assertEqual(self.config.read_text(), WG_CONFIG)
+        self.assertTrue(self.state["healthy"])
+
+    def test_guided_failed_first_database_can_retry(self):
+        self.guided_fixture()
+        self.change_state(first_database=True)
+        self.write_binary(self.candidate_binary, True)
+        self.candidate_config.write_text(WG_CONFIG + f"database: {{enabled: true, path: {self.database}}}\n")
+        self.variables["guided_config_hash"] = hashlib.sha256(self.candidate_config.read_bytes()).hexdigest()
+        self.assertEqual(self.deploy(), 0, self.output)
+        review = json.loads(self.review_path.read_text())
+        self.variables.update(deployment_preflight_only=False, guided_approval=review["token"])
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("Previous deployment restored", self.output)
+        self.assertTrue(self.state["healthy"])
+        self.assertEqual(self.config.read_text(), WG_CONFIG)
+        self.assertFalse(self.database.exists())
+        saved, = self.database.parent.glob("dnsfilter.db.previous-*")
+        self.assertIn(str(saved), self.output)
+        self.assertTrue(saved.read_bytes().startswith(b"SQLite format 3"))
+        self.variables.pop("guided_approval")
+        self.variables["deployment_preflight_only"] = True
+        self.assertEqual(self.deploy(), 0, self.output)
+
+    def test_guided_upgrade_and_unchanged_review(self):
+        self.guided_fixture()
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertEqual(self.state["starts"], 0)
+        review = json.loads(self.review_path.read_text())
+        self.variables.update(deployment_preflight_only=False, guided_approval=review["token"])
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertEqual(self.state["starts"], 1)
+        saved, = (self.work / "sets").iterdir()
+        self.assertEqual((saved / "config").read_text(), WG_CONFIG)
+        self.assertEqual((saved / "binary").read_bytes(), self.previous_binary)
+        self.assertTrue((saved / "manifest.json").is_file())
+        self.variables.pop("guided_approval")
+        self.variables["deployment_preflight_only"] = True
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertTrue(json.loads(self.review_path.read_text())["unchanged"])
+        self.assertEqual(self.state["starts"], 1)
+
+    def test_guided_change_after_review(self):
+        self.guided_fixture()
+        self.variables.update(deployment_preflight_only=False, guided_approval="0" * 64)
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("Reviewed inputs changed", self.output)
+        self.assertEqual(self.state["starts"], 0)
+        self.assertFalse((self.work / "sets").exists())
 
     def test_controller_preflight_preserves_local_build(self):
         for name in ["go.mod", "go.sum", "lib", "internal"]:

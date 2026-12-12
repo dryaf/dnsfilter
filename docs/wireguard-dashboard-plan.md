@@ -1,6 +1,6 @@
 # dnsfilter roadmap for WireGuard gateways
 
-**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 through v0.6.0 are tagged locally. v0.7.0 setup and v0.8.0 everyday usability are implemented in this checkout. v0.9.0 is planned. Its commands and screen labels are proposals.
+**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 through v0.6.0 are tagged locally. v0.7.0 setup and v0.8.0 everyday usability are implemented in this checkout. v0.9.0 is implemented in this checkout. See the [installation and recovery guide](operations.md) for supported paths and checks.
 
 The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer in the configured VPN range gets DNS filtering and a private page automatically. An administrator can identify the rule responsible for a block, correct a false positive, update lists and check service health. Existing installations can keep using upstream filtering without a database or web listener.
 
@@ -289,7 +289,7 @@ Capture a small, bounded reason code and alias indicator from the [original deci
 
 ### 1. Provide one guided entry point
 
-Propose `make setup` on the controller for the existing Ansible/systemd deployment. Keep the individual Make targets and CLI flags usable in automation. Offer **New installation**, **Review or upgrade** and **Diagnose or recover**. With no interactive terminal, require explicit options and stop at a review unless an existing deployment command is invoked deliberately.
+Use `make setup` on the controller for the existing Ansible/systemd deployment. Keep the individual Make targets and CLI flags usable in automation. Offer **New installation**, **Review or upgrade** and **Diagnose or recover**. With no interactive terminal, require explicit options and stop at a review unless an existing deployment command is invoked deliberately.
 
 1. **Check prerequisites.** Start the quickstart with the command to install Make on supported controllers. Have `make setup` identify missing Go, Ansible, collection, SSH or privilege requirements with the exact next step. Display the target host and selected local file. Inspect the target architecture, service, wg0 addresses and existing state read-only after the operator chooses the host. Never read WireGuard private keys or infer allowed client ranges from an interface mask.
 2. **Choose access.** Ask for peer networks and an optional test IP. Explain the gateway address versus the peer range. Generate a private candidate with the existing no-overwrite behavior. If a configuration exists, start from it and show a redacted diff. Stop on conflicting local and remote settings until the operator chooses the intended source.
@@ -301,7 +301,7 @@ Keep the first guided installer focused on the tested Linux amd64 and arm64 syst
 
 ### 2. Turn operational signals into useful warnings
 
-Propose `make doctor` for the controller and a local read-only `-doctor` command for SSH sessions. Provide concise human output and stable JSON for automation. Separate checks that require a running service from checks of files and saved state. Expose the runtime subset in **Administration → Overview**, with details under **Diagnostics**. Keep the personal dashboard free of infrastructure details and preserve existing `/health` and `/metrics` contracts.
+Use `make doctor` for the controller and a local read-only `-doctor` command for SSH sessions. Provide concise human output and stable JSON for automation. Separate checks that require a running service from checks of files and saved state. Expose the runtime subset in **Administration → Overview**, with details under **Diagnostics**. Keep the personal dashboard free of infrastructure details and preserve existing `/health` and `/metrics` contracts.
 
 Each finding needs a stable code, severity, observed time, affected capability, plain-language consequence, suggested action and verification step. Group repeated failures and show the most important action first. Use **Healthy**, **Warning**, **Critical** and **Unknown**. A skipped or unavailable check must never show a green result. Mark disabled features separately.
 
@@ -317,7 +317,7 @@ Use the existing [list status](../internal/policy/manager.go), [storage metrics]
 
 ### 3. Make recovery available over SSH
 
-Propose `make recover` as a guided controller command with equivalent local commands printed for offline use. Begin with diagnosis and a read-only recovery plan. Show the selected target, snapshot timestamp, schema compatibility, potential data loss, expected downtime and exact verification steps. Require explicit confirmation for writes. Keep restore and service control outside the web interface.
+Use `make recover` as a guided controller command with equivalent local commands printed for offline use. Begin with diagnosis and a read-only recovery plan. Show the selected target, snapshot timestamp, schema compatibility, potential data loss, expected downtime and exact verification steps. Require explicit confirmation for writes. Keep restore and service control outside the web interface.
 
 | Failure | Recovery path |
 | --- | --- |

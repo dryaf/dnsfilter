@@ -4,6 +4,18 @@ A high-performance, production-ready DNS proxy written in Go. This service acts 
 
 It runs as a system service or a rootless Podman container on Linux servers, protecting VPN gateways (WireGuard) or local networks.
 
+## WireGuard quickstart
+
+On a Debian or Ubuntu controller with Go 1.27.3 or later and verified SSH access to your existing wg0 gateway, run
+
+```bash
+sudo apt install make
+sudo apt install python3 python3-yaml ansible openssh-client
+make setup SSH_HOST=operator@gateway
+```
+
+Replace the example target with your SSH account and gateway. Review the proposed changes before confirming. See [installation and operational reliability](docs/operations.md) for upgrades, `make doctor`, `make recover` and rootless Podman instructions. v0.9.0 keeps SQLite schema 6.
+
 ## Features
 
 *   **Category Blocking:** Toggleable filters for Malware, Adult Content, and Advertisements.

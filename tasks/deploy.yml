@@ -9,9 +9,11 @@
 
 - name: Initialize deployment state
   set_fact:
+    guided_pending: ""
     deployment_live_changes: false
     deployment_web_prepared: false
     deployment_activation_attempted: false
+    deployment_candidate_attempted: false
     deployment_succeeded: false
     deployment_rollback_succeeded: false
     deployment_database_backup: ""
@@ -90,6 +92,18 @@
             deployment_previous_service: "{{ ansible_facts.services.get(service_name + '.service', {}) }}"
             deployment_previous_resolved: "{{ ansible_facts.services.get('systemd-resolved.service', {}) }}"
 
+        - name: Save the previous guided release before replacing any live files
+          when: deployment_guided | default(false) | bool and guided_upgrade | default(false) | bool
+          block:
+            - name: Preserve the previous binary, YAML and systemd unit
+              command:
+                argv: [python3, "{{ deployment_stage.path }}/gateway.py", begin]
+              register: guided_saved
+
+            - name: Remember private recovery location
+              set_fact:
+                guided_pending: "{{ guided_saved.stdout | from_json }}"
+
         - name: Mark start of live changes
           set_fact:
             deployment_live_changes: true
@@ -104,7 +118,7 @@
         - name: Install required system packages
           package:
             # setfacl lets a non-root SSH account run snapshot tasks as the service user.
-            name: "{{ ['ufw', 'libcap2-bin'] + (['acl'] if deployment_database_path else []) }}"
+            name: "{{ ['ufw', 'libcap2-bin'] + (['acl'] if deployment_database_path else []) + (['python3-yaml'] if deployment_guided | default(false) | bool and deployment_database_path else []) }}"
             state: present
             update_cache: yes
           when: "'bootstrap' in deployment_components"
@@ -236,6 +250,15 @@
                 deployment_database_backup: "{{ deployment_database_path }}.{{ deployment_stage.path | basename }}"
               when: deployment_database_file.stat.exists
 
+        - name: Verify the previous release against its pre-migration snapshot
+          command:
+            argv: [python3, "{{ deployment_stage.path }}/gateway.py", complete, "{{ guided_pending }}", "{{ deployment_database_backup }}"]
+          when: guided_pending | length > 0
+
+        - name: Mark that the candidate may now migrate SQLite
+          set_fact:
+            deployment_candidate_attempted: true
+
         - name: Activate service before checking DNS
           systemd:
             name: "{{ service_name }}"
@@ -321,6 +344,16 @@
         msg: "{{ 'Previous deployment restored.' if deployment_rollback_succeeded else 'Rejected before live changes.' }} {{ deployment_failure }}"
 
   always:
+    - name: Report private recovery files on failure
+      debug:
+        msg: "Preserved /var/backups/dnsfilter/{{ guided_pending }} for inspection."
+      when: guided_pending | length > 0 and not deployment_succeeded
+
+    - name: Publish and rotate verified guided recovery sets only after successful activation
+      command:
+        argv: [python3, "{{ deployment_stage.path }}/gateway.py", publish, "{{ guided_pending }}"]
+      when: guided_pending | length > 0 and deployment_succeeded
+
     - name: Remove verified deployment snapshot after success or completed recovery
       become_user: "{{ service_user }}"
       file:

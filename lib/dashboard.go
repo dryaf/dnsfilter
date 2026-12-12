@@ -87,6 +87,7 @@ func (p *DNSFilter) bindWeb(ctx context.Context) ([]webListener, *dashboard, err
 		if err != nil {
 			return nil, nil, err
 		}
+		p.adminLeaf = cert.Leaf
 		dash.auth = newAdminAuth(hash, p.now)
 		secure = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
 	}
@@ -278,7 +279,7 @@ func validRoute(w http.ResponseWriter, r *http.Request, admin bool) bool {
 			if r.Method == http.MethodPost {
 				method = http.MethodPost
 			}
-		case "/admin/login", "/admin/logout", "/admin/edit", "/admin/diagnose":
+		case "/admin/login", "/admin/logout", "/admin/edit", "/admin/diagnose", "/admin/observations":
 			valid = true
 			method = http.MethodPost
 		case "/admin/lists", "/admin/diagnostics":

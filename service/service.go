@@ -59,6 +59,9 @@ func runMain(args []string) error {
 	svcFlag := flags.String("service", "", "Control the system service.")
 	wgFlag := flags.Bool("wg", false, "Check WireGuard access during setup or require wg-quick@wg0.service during installation")
 	hashPassword := flags.Bool("hashPassword", false, "Generate an Argon2id admin hash from one password on stdin.")
+	doctor := flags.Bool("doctor", false, "Inspect configuration, policy and available runtime evidence without changing the gateway.")
+	asJSON := flags.Bool("json", false, "Print a versioned -doctor report as JSON.")
+	probe := flags.Bool("probe", false, "Also send bounded UDP and TCP DNS probes with -doctor.")
 	checkConfig := flags.Bool("checkConfig", false, "Validate configuration without starting listeners; print the listen address as JSON.")
 	checkPolicy := flags.Bool("checkPolicy", false, "Validate configuration and persisted filtering policy on a private temporary copy.")
 	checkSetup := flags.Bool("checkSetup", false, "Review configuration and access locally, without reading gateway files.")
@@ -80,7 +83,7 @@ func runMain(args []string) error {
 		return err
 	}
 	actions := 0
-	for _, selected := range []bool{*hashPassword, *admin != "", *checkConfig, *checkPolicy, *checkSetup, *checkGateway, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
+	for _, selected := range []bool{*doctor, *hashPassword, *admin != "", *checkConfig, *checkPolicy, *checkSetup, *checkGateway, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
 		if selected {
 			actions++
 		}
@@ -93,6 +96,15 @@ func runMain(args []string) error {
 	}
 	if *recoverLists && !*offline {
 		return errors.New("-recoverLists requires -offline -admin")
+	}
+	if !*doctor && (*asJSON || *probe) {
+		return errors.New("-probe and -json require -doctor")
+	}
+	if *doctor {
+		if flags.NArg() != 0 || *offline || *listenAddr != "" {
+			return errors.New("use -doctor with -configFile and optional -wg, -json or -probe")
+		}
+		return doctorCommand(os.Stdout, *configFile, *wgFlag, *asJSON, *probe)
 	}
 	if *admin != "" {
 		return adminCommand(*configFile, *offline, *recoverLists, append([]string{*admin}, flags.Args()...))

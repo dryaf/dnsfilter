@@ -37,6 +37,7 @@ func (c *Config) resolverStatus() map[string]resolverStatus {
 }
 
 type adminPage struct {
+	Health []Finding
 	policy.Settings
 	profilePage
 	rulePage
@@ -88,6 +89,14 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 		doc := m.Snapshot().Profiles()
 		v.Document, err = doc.YAML()
 		v.overview(doc, d.proxy.Config)
+	case "/observations":
+		if !d.proxy.Config.Statistics.UpstreamObservations {
+			http.NotFound(w, r)
+			return
+		}
+		observations, readErr := d.db.Observations(ctx, d.proxy.now())
+		err = readErr
+		v.Observations = observations[:min(len(observations), v.HistoryRows)]
 	case "/diagnostics", "/diagnose":
 		v.Tab = "/diagnostics"
 		if r.Method == http.MethodPost {
@@ -96,7 +105,7 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 				return
 			}
 		}
-		err = d.diagnostics(ctx, &v)
+		d.diagnostics(&v)
 	default:
 		http.NotFound(w, r)
 		return
@@ -104,6 +113,9 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 	if err != nil {
 		http.Error(w, "Data unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	if v.Tab == "" || v.Tab == "/diagnostics" {
+		v.Health = d.proxy.runtimeReport(d.db).Findings
 	}
 	renderPage(w, "admin", v)
 }
@@ -181,18 +193,10 @@ func editError(w http.ResponseWriter, err error) {
 	http.Error(w, "Change rejected. Check input, rule conflicts and list references. Keep at least one active default list in local or hybrid mode.", http.StatusUnprocessableEntity)
 }
 
-func (d *dashboard) diagnostics(ctx context.Context, v *adminPage) error {
+func (d *dashboard) diagnostics(v *adminPage) {
 	v.Resolvers = d.proxy.Config.resolverStatus()
 	v.Sources = d.proxy.manager.Load().Sources()
 	v.Database = d.db.Metrics()
 	v.Stats = d.proxy.reporting.metrics()
 	v.ObservationMode = d.proxy.Config.Statistics.UpstreamObservations
-	if v.ObservationMode {
-		observations, err := d.db.Observations(ctx, d.proxy.now())
-		if err != nil {
-			return err
-		}
-		v.Observations = observations[:min(len(observations), v.HistoryRows)]
-	}
-	return nil
 }

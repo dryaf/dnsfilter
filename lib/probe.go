@@ -17,6 +17,20 @@ func CheckDNS(ctx context.Context, address string) error {
 		return err
 	}
 	address = checkAndFallbackIP(address, "udp")
+	for _, network := range []string{"udp", "tcp"} {
+		if err := ProbeTransport(ctx, network, address); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ProbeTransport checks the requested listener without silently switching
+// to loopback if a specific tunnel address is absent.
+func ProbeTransport(ctx context.Context, network, address string) error {
+	if err := validateListenAddress(address); err != nil {
+		return err
+	}
 	host, port, _ := net.SplitHostPort(address)
 	if port == "0" {
 		return fmt.Errorf("cannot probe an ephemeral DNS port")
@@ -32,12 +46,7 @@ func CheckDNS(ctx context.Context, address string) error {
 	if net.ParseIP(host).To4() == nil {
 		source = net.IPv6loopback
 	}
-	for _, network := range []string{"udp", "tcp"} {
-		if err := probeDNSNetwork(ctx, network, address, source); err != nil {
-			return err
-		}
-	}
-	return nil
+	return probeDNSNetwork(ctx, network, address, source)
 }
 
 func probeDNSNetwork(ctx context.Context, network, address string, source net.IP) error {

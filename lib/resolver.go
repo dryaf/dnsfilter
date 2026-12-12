@@ -44,14 +44,15 @@ func (c *realDNSClient) ExchangeContext(ctx context.Context, m *dns.Msg, a strin
 // Resolver Definitions
 
 type Resolver struct {
-	lastExchange  *atomic.Int64
-	dnsClient     dnsExchanger `yaml:"-"`
-	httpsClient   *http.Client `yaml:"-"`
-	Name          string       `yaml:"name"`
-	Addr          string       `yaml:"addr"`
-	URL           string       `yaml:"url"`
-	Protocol      string       `yaml:"protocol"`
-	TLSServerName string       `yaml:"tls_server_name"`
+	lastExchange    *atomic.Int64
+	previousFailure *atomic.Int64
+	dnsClient       dnsExchanger `yaml:"-"`
+	httpsClient     *http.Client `yaml:"-"`
+	Name            string       `yaml:"name"`
+	Addr            string       `yaml:"addr"`
+	URL             string       `yaml:"url"`
+	Protocol        string       `yaml:"protocol"`
+	TLSServerName   string       `yaml:"tls_server_name"`
 }
 
 func (resolver *Resolver) LoadAndValidate(isTest bool) error {
@@ -84,6 +85,7 @@ func (resolver *Resolver) LoadAndValidate(isTest bool) error {
 	}
 	resolver.Protocol = protocol
 	resolver.lastExchange = new(atomic.Int64)
+	resolver.previousFailure = new(atomic.Int64)
 
 	if resolver.URL != "" {
 		parsed, err := url.ParseRequestURI(resolver.URL)
@@ -194,10 +196,15 @@ func (resolver *Resolver) resolve(ctx context.Context, m *dns.Msg, logger *slog.
 	resp, err := resolver.exchangeWithCookies(ctx, m, logger)
 	if resolver.lastExchange != nil {
 		at := time.Now().Unix()
-		if err != nil {
+		// A negative answer is useful evidence. SERVFAIL is an upstream
+		// failure even when transport and message validation succeeded.
+		if err != nil || resp == nil || resp.Rcode == dns.RcodeServerFailure {
 			at = -at
 		}
-		resolver.lastExchange.Store(at)
+		previous := resolver.lastExchange.Swap(at)
+		if resolver.previousFailure != nil {
+			resolver.previousFailure.Store(-previous)
+		}
 	}
 	if err != nil {
 		return nil, false, err

@@ -2,6 +2,8 @@
 
 These examples use gateway `10.99.0.1`, peer network `10.99.0.0/24` and peer `10.99.0.2`. Substitute your own values. The gateway must already have an active `wg0` interface managed by `wg-quick@wg0`. dnsfilter does not read WireGuard keys, create peers or infer peer permissions from an interface mask.
 
+For a guided installation or upgrade with retained recovery sets, start with [make setup](operations.md). The commands below are the individual steps for operators managing deployment and backups separately.
+
 ## First install
 
 1. On your computer, configure the [SSH target](../README.md#1-environment-variables-env) in `.env`. Install Go, Make and Ansible with the `community.general` collection.

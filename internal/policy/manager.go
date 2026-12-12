@@ -415,6 +415,11 @@ func (m *Manager) Metrics() ListMetrics {
 // ErrDefaultLists identifies a missing prerequisite that offline list repair can fix.
 var ErrDefaultLists = errors.New("local and hybrid ad filtering require an active default list")
 
+// DefaultListsReady reports whether startup with local ad filtering can proceed.
+func DefaultListsReady(sources []Source) bool {
+	return requireActive(sources) == nil
+}
+
 func requireActive(sources []Source) error {
 	ready := false
 	for _, s := range sources {
