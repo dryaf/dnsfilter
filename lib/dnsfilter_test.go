@@ -578,7 +578,7 @@ func TestMetricsDuringResolution(t *testing.T) {
 			filter.Resolve(writer, query)
 		}
 	}()
-	handler := filter.metricsHandler()
+	handler := filter.metricsHandler(nil)
 	readMetrics := func() Stats {
 		t.Helper()
 		response := httptest.NewRecorder()

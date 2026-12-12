@@ -8,11 +8,14 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/kardianos/service"
 
+	"github.com/dryaf/dnsfilter/internal/storage"
 	"github.com/dryaf/dnsfilter/lib"
 )
 
@@ -52,6 +55,9 @@ func runMain(args []string) error {
 	wgFlag := flags.Bool("wg", false, "Set to true to require wg-quick@wg0.service")
 	checkConfig := flags.Bool("checkConfig", false, "Validate configuration without starting listeners; print the listen address as JSON.")
 	checkDNS := flags.String("checkDNS", "", "Check UDP and TCP DNS at this local address and exit.")
+	checkDB := flags.Bool("checkDatabase", false, "Check database compatibility and free space without migrating.")
+	backup := flags.String("backupDatabase", "", "Back up the stopped service's database to a new absolute path.")
+	restore := flags.String("restoreDatabase", "", "Restore the stopped service's database from an absolute backup path.")
 
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -59,8 +65,17 @@ func runMain(args []string) error {
 		}
 		return err
 	}
-	if (*checkConfig && *checkDNS != "") || ((*checkConfig || *checkDNS != "") && *svcFlag != "") {
-		return errors.New("configuration checks, DNS probes and service control cannot be combined")
+	actions := 0
+	for _, selected := range []bool{*checkConfig, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
+		if selected {
+			actions++
+		}
+	}
+	if actions > 1 {
+		return errors.New("choose only one check, database operation or service control action")
+	}
+	if *checkDB || *backup != "" || *restore != "" {
+		return databaseCommand(*configFile, *backup, *restore)
 	}
 	if *checkConfig {
 		return checkConfigFile(*configFile, *listenAddr)
@@ -116,7 +131,45 @@ func checkConfigFile(configFile, listenAddr string) error {
 	if err := validated.Validate(); err != nil {
 		return err
 	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]string{"listen_addr": validated.ListenAddr})
+	result := map[string]string{"listen_addr": validated.ListenAddr}
+	if validated.Database.Enabled {
+		result["database_path"] = validated.Database.Path
+	}
+	return json.NewEncoder(os.Stdout).Encode(result)
+}
+
+func databaseCommand(configFile, backup, restore string) error {
+	cfg, err := lib.ConfigFromFile(configFile)
+	if err != nil {
+		return err
+	}
+	if err = cfg.Validate(); err != nil {
+		return err
+	}
+	if !cfg.Database.Enabled {
+		return errors.New("database is disabled")
+	}
+	path := cfg.Database.Path
+	reserved := []string{path, path + ".lock", path + "-wal", path + "-shm", path + "-journal"}
+	for _, file := range []string{backup, restore} {
+		if file != "" && (!filepath.IsAbs(file) || filepath.Clean(file) != file || slices.Contains(reserved, file)) {
+			return errors.New("choose an absolute backup path distinct from the database")
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	switch {
+	case backup != "":
+		return storage.Backup(ctx, path, backup)
+	case restore != "":
+		previous, err := storage.Restore(ctx, path, restore)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"preserved_database": previous})
+	default:
+		return storage.Check(ctx, path)
+	}
 }
 
 type program struct {

@@ -128,6 +128,49 @@ DNS server cookies are specific to an upstream. Each upstream exchange starts wi
 
 The proxy removes upstream EDNS padding and limits UDP replies to the client's advertised size, with a 512-byte minimum and a 1,232-byte maximum. Clients can retry truncated replies over TCP. If a compressed TCP reply still exceeds 65,535 bytes, the proxy returns SERVFAIL.
 
+### Optional SQLite storage
+
+Storage is disabled by default. Existing configurations create no database directory or files. Enable it with this section in `config.yml`.
+
+```yaml
+database:
+  enabled: true
+  path: /var/lib/dnsfilter/dnsfilter.db
+  cleanup_interval: 1h
+```
+
+Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 1 stores only the migration version and UTC application time.** DNS answers stay in memory and requests never wait for SQLite. Public lists, block history and client dashboards are [later milestones](docs/wireguard-dashboard-plan.md).
+
+Use a dedicated local directory owned by the service account (mode `0700`) with private files (`0600`). Keep the configuration and executable outside this directory. Each gateway needs its own database. The service holds an exclusive lock on `<path>.lock` while running. Leave the lock file in place after shutdown.
+
+Startup checks integrity, schema history and available space before serving. It applies embedded migrations in a transaction and saves a verified `.before-v<version>-<timestamp>` snapshot before upgrading an existing schema. Incompatible, corrupt, busy or unwritable required state can prevent startup. Each connection enables foreign keys and waits up to one second for a SQLite lock. The service serializes writes and periodically checkpoints the write-ahead log (WAL). A maintenance failure is logged and retried on the next interval. Cache cleanup and database maintenance stop with the service.
+
+### Database checks and recovery
+
+`-checkConfig` validates YAML without accessing the database. Its JSON includes `database_path` when enabled. `-checkDatabase` checks compatibility and space without migrating. A missing database is valid on a first install. Allow at least 1 MiB free plus space for snapshots, migration work and WAL growth.
+
+For a manual snapshot on an Ansible host, keep the matching executable and YAML and use a new backup filename each time. Run database commands as the service account. Substitute the configured DNS address for the final probe.
+
+```bash
+sudo -u dnsfilter /usr/local/bin/dns_filter -configFile /etc/dnsfilter.yml -checkDatabase
+sudo systemctl stop dns-filter
+sudo -u dnsfilter /usr/local/bin/dns_filter -configFile /etc/dnsfilter.yml \
+  -backupDatabase /var/lib/dnsfilter/pre-upgrade.db
+sudo systemctl start dns-filter
+/usr/local/bin/dns_filter -checkDNS 127.0.0.1:53
+```
+
+Backup uses [SQLite VACUUM INTO](https://sqlite.org/lang_vacuum.html#vacuuminto) and verifies the result before publishing it. Copy the completed snapshot to protected storage. Copying a live main file alone can lose committed WAL data.
+
+To roll back, stop the service and run the following command using a binary that understands the backup schema. Restore the matching executable and YAML before restarting.
+
+```bash
+sudo -u dnsfilter /usr/local/bin/dns_filter -configFile /etc/dnsfilter.yml \
+  -restoreDatabase /var/lib/dnsfilter/pre-upgrade.db
+```
+
+Restore verifies a temporary copy, preserves any existing main file as `.previous-<timestamp>` and atomically installs the verified copy. If journals remain after a crash, restore refuses to mix them with a snapshot. Preserve the entire old directory, prepare a clean service-owned directory, then restore from a verified backup outside it. Check ownership, start the service and repeat the UDP and TCP probe. Retain recovery files until verification succeeds.
+
 ## Development
 
 The project uses a `Makefile` to standardize development tasks.
@@ -170,6 +213,8 @@ The checks are also available directly:
 ```
 
 `-checkConfig` validates without opening listeners and prints the configured listen address as JSON. `-checkDNS` checks both transports by querying the root NS records. The local deployment tests simulate the service manager and readiness outcomes while exercising real Ansible file operations and the binary's configuration validator.
+
+With storage enabled, Ansible checks the schema and available space before live changes. It provisions the default state directory for the service user. For a custom location, set `target_state_dir` to the dedicated parent or provision it yourself. A binary upgrade stops the writer and takes a temporary snapshot of existing state. Failed activation restores the snapshot before restarting the old service. An incomplete rollback reports the retained recovery paths. Config-only updates preserve the database.
 
 ### Full Deployment
 Builds the binary, uploads it, installs system dependencies, and restarts the service.
@@ -228,6 +273,30 @@ sudo sysctl -p /etc/sysctl.d/90-dnsfilter-rootless.conf
 ```
 
 This permits **all local unprivileged users** to bind ports 53 and above. Keep an existing lower value. Ensure the configured DNS and metrics ports are free and allow inbound UDP/TCP 53 only from the intended VPN/LAN networks in the host firewall. For testing without changing this setting, choose a high port such as `1053` in both `config.yml` and `quadlet.health_cmd`.
+
+### Persistent storage with Podman
+
+When enabling SQLite, create the state directory as the deployment user on the target and uncomment the matching volume in `deploy.yaml`. Keep it outside the release and build directories. The existing user namespace maps the deployment account to UID/GID 65532.
+
+```bash
+install -d -m 0700 "$HOME/.local/share/dnsfilter"
+```
+
+For the local run command below, add `-v "$HOME/.local/share/dnsfilter:/var/lib/dnsfilter:rw,Z"` before the image. Mount the whole directory so the WAL and shared-memory files stay together. The root filesystem and YAML remain read-only.
+
+Before replacing a container, retain the previous image and YAML. Stop the service and take a snapshot with the current image. This example uses the local image and config.
+
+```bash
+podman run --rm --network none --read-only \
+  --userns=keep-id:uid=65532,gid=65532 \
+  --cap-drop=all --security-opt=no-new-privileges \
+  -v "$PWD/config.yml:/etc/dnsfilter.yml:ro,Z" \
+  -v "$HOME/.local/share/dnsfilter:/var/lib/dnsfilter:rw,Z" \
+  localhost/dnsfilter:local /dns-filter -configFile /etc/dnsfilter.yml \
+  -backupDatabase /var/lib/dnsfilter/pre-upgrade.db
+```
+
+Image rollback leaves the persistent mount in place. If the schema changed, keep the candidate stopped, repeat this command with `-restoreDatabase` using the saved image and YAML, then start the previous release and run its health check. Follow the [recovery steps](#database-checks-and-recovery) if journals remain.
 
 ### Release and Operation
 
@@ -290,8 +359,11 @@ Once deployed, the service exposes an HTTP server on `127.0.0.1:8080` by default
     }
     ```
 
+With SQLite enabled, `/metrics` also includes a `database` object with `schema_version`, `size_bytes`, `wal_bytes`, `free_bytes`, `write_failures`, `maintenance_failures` and `last_maintenance_unix`. File and space measurements are sampled at startup and on each maintenance tick. The last successful maintenance time is zero until the first success. Counters reset on restart.
+
 ## Project Structure
 
+*   `internal/storage/`: SQLite lifecycle, migrations, recovery and metrics.
 *   `lib/`: Core logic (Filtering, Caching, DoH client, Metrics).
 *   `service/`: Service wrapper (kardianos/service) and CLI entry point.
 *   `build_and_deploy.yml`: Ansible playbook.

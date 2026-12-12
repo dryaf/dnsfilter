@@ -8,6 +8,7 @@
     binary_name: dns_filter
     target_bin: "/usr/local/bin/{{ binary_name }}"
     target_config: /etc/dnsfilter.yml
+    target_state_dir: /var/lib/dnsfilter
     target_service_file: "/etc/systemd/system/{{ service_name }}.service"
     target_resolv_conf: /etc/resolv.conf
     local_binary_path: "{{ playbook_dir }}/service/{{ binary_name }}_linux"

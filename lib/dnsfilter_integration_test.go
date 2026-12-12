@@ -2,17 +2,23 @@ package lib
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/dryaf/dnsfilter/internal/storage"
 )
 
 // Reserve the addresses together so the kernel cannot return the same port
@@ -42,12 +48,16 @@ func TestIntegration_RunAndResolve(t *testing.T) {
 	ports := getFreeTestPorts(t, 2)
 	dnsPort, metricsPort := ports[0], ports[1]
 
+	tmpDir := t.TempDir()
 	// Create a dummy config
 	configContent := fmt.Sprintf(`
 listen_addr: "127.0.0.1:%d"
 metrics_addr: "127.0.0.1:%d"
 request_timeout: 2s
 cache_size: 100
+database:
+  enabled: true
+  path: %q
 filter_ads: true
 whitelist:
   - "good.com."
@@ -57,9 +67,8 @@ resolver_unfiltered:
 resolver_anti_ads:
   addr: "1.1.1.1:53"
   name: "dummy"
-`, dnsPort, metricsPort)
+`, dnsPort, metricsPort, filepath.Join(tmpDir, "state", "test.db"))
 
-	tmpDir := t.TempDir()
 	configFile := filepath.Join(tmpDir, "config.yml")
 	if err := os.WriteFile(configFile, []byte(configContent), 0644); err != nil {
 		t.Fatal(err)
@@ -111,6 +120,10 @@ resolver_anti_ads:
 	}()
 
 	waitForHealth(t, filter.Config.MetricsAddr)
+
+	// Hold a competing writer for both DNS transports and the metrics request.
+	// None of those handlers should wait for SQLite.
+	holdDatabaseWriter(t, filter.Config.Database.Path)
 
 	// 4. Test DNS Resolution (UDP)
 	c := new(dns.Client)
@@ -327,4 +340,112 @@ func TestRunContextAlreadyCancelled(t *testing.T) {
 	if err := filter.RunContext(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestDatabaseServiceLifecycle(t *testing.T) {
+	for _, mode := range []string{"enabled", "disabled", "broken"} {
+		t.Run(mode, func(t *testing.T) {
+			ports := getFreeTestPorts(t, 2)
+			path := filepath.Join(t.TempDir(), "state", "service.db")
+			cfg := &Config{ListenAddr: fmt.Sprintf("127.0.0.1:%d", ports[0]), MetricsAddr: fmt.Sprintf("127.0.0.1:%d", ports[1]),
+				Database: DatabaseConfig{Enabled: mode != "disabled", Path: path, CleanupInterval: 5 * time.Millisecond}}
+			filter := &DNSFilter{Config: cfg, Cache: NewDNSCache(10, 1), stats: &Stats{}}
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			if mode == "broken" {
+				if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := filter.RunContext(ctx); err == nil || !strings.Contains(err.Error(), "open database") {
+					t.Fatalf("startup error: %v", err)
+				}
+				assertListenersClosed(t, cfg.ListenAddr, cfg.MetricsAddr)
+				return
+			}
+			done := make(chan error, 1)
+			go func() { done <- filter.RunContext(ctx) }()
+			waitForHealth(t, cfg.MetricsAddr)
+			checkDatabaseMetrics(t, cfg)
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown timed out")
+			}
+			assertListenersClosed(t, cfg.ListenAddr, cfg.MetricsAddr)
+			if mode == "disabled" {
+				if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("created state while disabled")
+				}
+			} else if err := storage.Backup(t.Context(), path, path+".backup"); err != nil {
+				t.Fatalf("database still busy after shutdown: %v", err)
+			}
+		})
+	}
+}
+
+func checkDatabaseMetrics(t *testing.T, cfg *Config) {
+	t.Helper()
+	client := http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	deadline := time.Now().Add(time.Second)
+	for {
+		resp, err := client.Get("http://" + cfg.MetricsAddr + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Database *storage.Metrics `json:"database"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Database.Enabled {
+			if result.Database != nil {
+				t.Fatal("database metrics when disabled")
+			}
+			break
+		}
+		m := result.Database
+		if m == nil || m.SchemaVersion != 1 || m.FreeBytes == 0 || m.SizeBytes == 0 {
+			t.Fatalf("unexpected metrics: %+v", m)
+		}
+		if m.LastMaintenance != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("maintenance did not run")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func holdDatabaseWriter(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.Exec("ROLLBACK"); err != nil {
+			t.Error(err)
+		}
+	})
 }

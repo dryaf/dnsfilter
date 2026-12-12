@@ -10,6 +10,7 @@ import (
 
 	"github.com/kardianos/service"
 
+	"github.com/dryaf/dnsfilter/internal/storage"
 	"github.com/dryaf/dnsfilter/lib"
 )
 
@@ -243,5 +244,55 @@ func TestConfigurationCheckDoesNotStartService(t *testing.T) {
 	}
 	if err := runMain([]string{"-checkConfig", "-service", "restart"}); err == nil {
 		t.Fatal("accepted conflicting validation and service control")
+	}
+}
+
+func TestDatabaseCLI(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state", "test.db")
+	config := filepath.Join(dir, "config.yml")
+	backup := filepath.Join(dir, "snapshot")
+	base := "listen_addr: 127.0.0.1:0\nresolver_unfiltered: {addr: '127.0.0.1:853'}\n"
+	run := func(args ...string) error { return runMain(append([]string{"-configFile", config}, args...)) }
+	if err := os.WriteFile(config, []byte(base), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if run("-checkDatabase") == nil {
+		t.Fatal("accepted disabled database")
+	}
+	if err := os.WriteFile(config, []byte(base+"database:\n  enabled: true\n  path: "+path+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"-checkConfig", "-checkDatabase"} {
+		if err := run(flag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"-checkDatabase", "-checkConfig"}, {"-backupDatabase", backup, "-restoreDatabase", backup}, {"-backupDatabase", "relative.db"}, {"-backupDatabase", path + "-wal"}, {"-restoreDatabase", path}} {
+		if run(args...) == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("validation created state")
+	}
+	s, err := storage.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = run("-backupDatabase", backup); err != nil {
+		t.Fatal(err)
+	}
+	if err = run("-checkDatabase"); err != nil {
+		t.Fatal(err)
+	}
+	if err = run("-restoreDatabase", backup); err != nil {
+		t.Fatal(err)
+	}
+	if err = run("-checkDatabase"); err != nil {
+		t.Fatal(err)
 	}
 }

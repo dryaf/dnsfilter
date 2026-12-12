@@ -3,6 +3,12 @@ metrics_addr: 127.0.0.1:8080 # JSON metrics & health check, local access only
 request_timeout: 4s
 cache_size: 10000          # New: Max number of cached DNS responses
 
+# Optional local SQLite state (disabled by default).
+# database:
+#   enabled: true
+#   path: /var/lib/dnsfilter/dnsfilter.db
+#   cleanup_interval: 1h
+
 # Loopback is always allowed. Restrict these networks to your VPN/LAN subnets.
 # If omitted or empty, only loopback clients are accepted.
 allowed_clients:

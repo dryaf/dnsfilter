@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -27,13 +28,11 @@ func NewDNSCache(capacity int, minTTL uint32) *DNSCache {
 	if capacity <= 0 {
 		capacity = 1000
 	}
-	cache := &DNSCache{
+	return &DNSCache{
 		items:    make(map[string]CacheEntry),
 		capacity: capacity,
 		minTTL:   minTTL,
 	}
-	go cache.cleanupLoop()
-	return cache
 }
 
 // GenerateKey creates a unique key based on the Question (Name, Type, Class).
@@ -135,10 +134,16 @@ func (c *DNSCache) Set(key string, msg *dns.Msg) {
 	}
 }
 
-func (c *DNSCache) cleanupLoop() {
-	ticker := time.NewTicker(1 * time.Minute)
-	for range ticker.C {
-		c.prune()
+func (c *DNSCache) cleanupLoop(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.prune()
+		}
 	}
 }
 

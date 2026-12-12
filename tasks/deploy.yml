@@ -13,6 +13,7 @@
     deployment_activation_attempted: false
     deployment_succeeded: false
     deployment_rollback_succeeded: false
+    deployment_database_backup: ""
     deployment_files:
       - {name: binary, path: "{{ target_bin }}"}
       - {name: config, path: "{{ target_config }}"}
@@ -43,9 +44,16 @@
       register: deployment_validation
       changed_when: false
 
-    - name: Record DNS readiness address
+    - name: Record DNS readiness address and optional SQLite path
       set_fact:
         deployment_probe_address: "{{ (deployment_validation.stdout | from_json).listen_addr }}"
+        deployment_database_path: "{{ (deployment_validation.stdout | from_json).database_path | default('') }}"
+
+    - name: Check database compatibility and free space before changing the host
+      command:
+        argv: ["{{ deployment_validator }}", -checkDatabase, -configFile, "{{ deployment_stage.path }}/config.yml"]
+      when: deployment_database_path | length > 0
+      changed_when: false
 
     - name: Inspect previous files without following symlinks
       stat:
@@ -82,7 +90,8 @@
 
     - name: Install required system packages
       package:
-        name: [ufw, libcap2-bin]
+        # setfacl lets a non-root SSH account run snapshot tasks as the service user.
+        name: "{{ ['ufw', 'libcap2-bin'] + (['acl'] if deployment_database_path else []) }}"
         state: present
         update_cache: yes
       when: "'bootstrap' in deployment_components"
@@ -101,6 +110,16 @@
         shell: /bin/false
         create_home: no
       when: "'setup' in deployment_components"
+
+    - name: Provision the dedicated database directory only when enabled
+      file:
+        path: "{{ target_state_dir }}"
+        state: directory
+        owner: "{{ service_user }}"
+        group: "{{ service_group }}"
+        mode: "0700"
+        follow: false
+      when: deployment_database_path | length > 0 and deployment_database_path | dirname == target_state_dir
 
     - name: Stop conflicting system resolver
       systemd:
@@ -162,6 +181,32 @@
       set_fact:
         deployment_activation_attempted: true
 
+    - name: Prepare SQLite rollback for a binary upgrade
+      when: deployment_database_path | length > 0 and 'binary' in deployment_components
+      block:
+        - name: Check for existing persistent state
+          stat:
+            path: "{{ deployment_database_path }}"
+            get_checksum: false
+          register: deployment_database_file
+
+        - name: Quiesce the current database writer
+          systemd:
+            name: "{{ service_name }}"
+            state: stopped
+          when: deployment_database_file.stat.exists and deployment_previous_service.state | default('') == 'running'
+
+        - name: Create a verified private SQLite snapshot as the service user
+          become_user: "{{ service_user }}"
+          command:
+            argv: ["{{ target_bin }}", -configFile, "{{ target_config }}", -backupDatabase, "{{ deployment_database_path }}.{{ deployment_stage.path | basename }}"]
+          when: deployment_database_file.stat.exists
+
+        - name: Record snapshot only after successful verification
+          set_fact:
+            deployment_database_backup: "{{ deployment_database_path }}.{{ deployment_stage.path | basename }}"
+          when: deployment_database_file.stat.exists
+
     - name: Activate service before checking DNS
       systemd:
         name: "{{ service_name }}"
@@ -222,6 +267,7 @@
           fail:
             msg: >-
               Deployment failed and rollback was incomplete. Recovery files remain in {{ deployment_stage.path }}.
+              {{ 'SQLite snapshot ' + deployment_database_backup if deployment_database_backup else '' }}
               Rollback failed at {{ ansible_failed_task.name }}.
               Original error: {{ deployment_failure }}
 
@@ -230,6 +276,13 @@
         msg: "{{ 'Previous deployment restored.' if deployment_rollback_succeeded else 'Rejected before live changes.' }} {{ deployment_failure }}"
 
   always:
+    - name: Remove verified deployment snapshot after success or completed recovery
+      become_user: "{{ service_user }}"
+      file:
+        path: "{{ deployment_database_backup }}"
+        state: absent
+      when: deployment_database_backup | length > 0 and (deployment_succeeded or deployment_rollback_succeeded)
+
     - name: Remove staging files after success or completed recovery
       file:
         path: "{{ deployment_stage.path }}"

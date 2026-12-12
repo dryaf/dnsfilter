@@ -5,11 +5,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConfigRejectsUnusableConfigurations(t *testing.T) {
 	base := "listen_addr: 127.0.0.1:0\nresolver_unfiltered:\n  addr: 127.0.0.1:853\n"
 	for name, config := range map[string]string{
+		"unknown database key":         base + "database: {enabled: true, cleanup: 1h}\n",
+		"duplicate database flag":      base + "database: {enabled: true, enabled: false}\n",
+		"relative database":            base + "database: {enabled: true, path: file.db}\n",
+		"empty database path":          base + "database: {enabled: true, path: ''}\n",
+		"unclean database path":        base + "database: {enabled: true, path: /tmp/../file.db}\n",
+		"zero cleanup interval":        base + "database: {enabled: true, cleanup_interval: 0s}\n",
+		"negative cleanup interval":    base + "database: {cleanup_interval: -1s}\n",
+		"database without resolver":    "listen_addr: 127.0.0.1:53\ndatabase: {enabled: true}\n",
 		"no resolvers":                 "listen_addr: 127.0.0.1:0\n",
 		"missing malware resolver":     base + "filter_malware: true\n",
 		"missing porn resolver":        base + "filter_porn: true\n",
@@ -57,5 +66,26 @@ func TestConfigAcceptsSupportedResolverSelections(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestDatabaseDefaults(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		config := "listen_addr: 127.0.0.1:0\nresolver_unfiltered: {addr: '127.0.0.1:853'}\n"
+		if enabled {
+			config += "database: {enabled: true}\n"
+		}
+		file := filepath.Join(t.TempDir(), "config.yml")
+		if err := os.WriteFile(file, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		filter, err := NewDNSFilter(file, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := DatabaseConfig{Enabled: enabled, Path: "/var/lib/dnsfilter/dnsfilter.db", CleanupInterval: time.Hour}
+		if got := filter.Config.Database; got != want || len(filter.Config.Resolvers) != 1 {
+			t.Fatalf("database=%+v resolvers=%v", got, filter.Config.Resolvers)
+		}
 	}
 }

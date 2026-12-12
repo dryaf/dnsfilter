@@ -1,6 +1,6 @@
 # dnsfilter roadmap for WireGuard gateways
 
-**Status** — v0.1.1 includes the DNS and rollback fixes described below. The v0.2.0 through v0.6.0 milestones, configuration keys, commands and data structures are proposals.
+**Status** — v0.1.1 includes the DNS and rollback fixes described below. The v0.2.0 storage milestone is implemented in this checkout. The v0.3.0 through v0.6.0 milestones remain proposals.
 
 The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer in the configured VPN range gets DNS filtering and a private page automatically. An administrator can identify the rule responsible for a block, correct a false positive, update lists and check service health. Existing installations can keep using upstream filtering without a database or web listener.
 
@@ -39,7 +39,11 @@ Keep [the public resolver API](../lib/dnsfilter.go) compatible. Introduce a priv
 
 ## v0.2.0 — Storage and worker lifecycle
 
-### First implementation steps
+### Implementation scope
+
+See the [storage and recovery guide](../README.md#optional-sqlite-storage) for the supported configuration and CLI. [Schema 1](../internal/storage/migrations/001_schema.sql) records migrations only. The maintenance worker checkpoints the WAL and samples metrics. Later releases add the updater, statistics writer, retention and corresponding configuration fields. No DNS queries, client identifiers or upstream verdicts are persisted in v0.2.0.
+
+### Design requirements
 
 1. Add typed configuration sections to [Config](../lib/dnsfilter.go). Its inline resolver map would otherwise consume new top-level keys. Test old configurations, unknown fields in new sections, duplicate keys, invalid combinations and missing required resolvers. Keep [`-checkConfig`](../service/service.go) side-effect free. It must work before the state directory exists.
 2. Add a small internal storage package with versioned, embedded SQL migrations and a temporary-database test harness. Pin [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) and test `CGO_ENABLED=0` builds for Linux amd64 and arm64. Verify the linked SQLite version includes the [WAL-reset fix](https://sqlite.org/wal.html#walreset).
@@ -199,7 +203,7 @@ Use [Argon2id password hashes](https://cheatsheetseries.owasp.org/cheatsheets/Pa
 
 ## Proposed configuration for this gateway
 
-The following is an illustrative overlay for the future v0.5.0 schema. Keep the existing resolver definitions. Do not apply it to v0.1.x. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
+The following is an illustrative overlay for the future v0.5.0 schema. Keep the existing resolver definitions. Do not apply it to v0.1.x or v0.2.0. The v0.2.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
 
 ```yaml
 listen_addr: 0.0.0.0:53

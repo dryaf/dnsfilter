@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"context"
 	"net"
 	"testing"
 	"time"
@@ -221,5 +222,33 @@ func TestDNSCachePreservesRecordLifetimes(t *testing.T) {
 	hit.Answer[0].Header().Ttl = 1
 	if again := cache.Get("key"); again.Answer[0].Header().Ttl < 294 {
 		t.Error("cache shares mutable records with its callers")
+	}
+}
+
+func TestCacheCleanupStopsWithContext(t *testing.T) {
+	cache := NewDNSCache(10, 1)
+	cache.items["expired"] = CacheEntry{Expires: time.Now().Add(-time.Hour)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); cache.cleanupLoop(ctx, time.Millisecond) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		cache.mu.RLock()
+		n := len(cache.items)
+		cache.mu.RUnlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expired entry was not pruned")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup failed to stop")
 	}
 }

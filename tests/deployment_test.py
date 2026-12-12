@@ -11,6 +11,7 @@ import pwd
 import grp
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -40,6 +41,7 @@ class DeploymentTests(unittest.TestCase):
         self.work = Path(self.temp.name)
         self.state_path = self.work / "state.json"
         self.config = self.work / "live.yml"
+        self.database = self.work / "state" / "dnsfilter.db"
         self.binary_path = self.work / "live-binary"
         self.unit = self.work / "dns-filter.service"
         self.resolver = self.work / "resolv.conf"
@@ -67,6 +69,7 @@ class DeploymentTests(unittest.TestCase):
             "service_group": grp.getgrgid(os.getgid()).gr_name,
             "target_bin": str(self.binary_path),
             "target_config": str(self.config),
+            "target_state_dir": str(self.database.parent),
             "target_service_file": str(self.unit),
             "target_resolv_conf": str(self.resolver),
             "local_binary_path": str(self.candidate_binary),
@@ -95,13 +98,20 @@ class DeploymentTests(unittest.TestCase):
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 state_path = Path({str(self.state_path)!r})
 state = json.loads(state_path.read_text())
-if sys.argv[1] == '-checkConfig':
+if any(flag in sys.argv for flag in ['-checkConfig', '-checkDatabase', '-backupDatabase', '-restoreDatabase']):
     os.execv({str(self.binary)!r}, [{str(self.binary)!r}] + sys.argv[1:])
 elif sys.argv[1] == '-test-start':
     state['healthy'] = not {broken!r} and '# runtime-fail' not in Path(state['config']).read_text()
+    if {broken!r} and state.get('database'):
+        with sqlite3.connect(state['database']) as db:
+            db.execute("UPDATE fixture SET value = 'failed candidate'")
+        db.close()
+        if state.get('unclean'):
+            Path(state['database'] + '-wal').write_bytes(b"unclean")
 elif sys.argv[1] == '-checkDNS':
     state['events'].append({{'probe': sys.argv[2], 'resolver': Path(state['resolver']).read_text()}})
     state_path.write_text(json.dumps(state))
@@ -257,6 +267,63 @@ state_path.write_text(json.dumps(state))
         self.assertEqual(len(backups), 1, self.output)
         self.assertEqual(backups[0].read_text(), VALID_CONFIG)
         self.assertIn("rollback was incomplete", self.output)
+
+    def enable_database(self, version=1):
+        self.database.parent.mkdir(mode=0o700)
+        self.database.touch(mode=0o600)
+        with sqlite3.connect(self.database) as db:
+            db.executescript((ROOT / "internal/storage/migrations/001_schema.sql").read_text())
+            db.execute("INSERT INTO schema_migrations VALUES (1, 123)")
+            db.execute(f"PRAGMA user_version={version}")
+            db.execute("CREATE TABLE fixture (value TEXT)")
+            db.execute("INSERT INTO fixture VALUES ('original')")
+        db.close()
+        config = VALID_CONFIG + f"database:\n  enabled: true\n  path: {self.database}\n"
+        self.config.write_text(config)
+        self.candidate_config.write_text(config + "# updated\n")
+        self.change_state(database=str(self.database))
+
+    def test_incompatible_database_rejected_before_activation(self):
+        self.enable_database(version=999)
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("Rejected before live changes.", self.output)
+        self.assertEqual(self.state["events"], [])
+
+    def test_config_only_preserves_state(self):
+        self.enable_database()
+        before = self.database.read_bytes()
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertEqual(self.database.read_bytes(), before)
+        self.assertEqual(self.database.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_failed_database_recovery_retains_snapshot(self):
+        self.enable_database()
+        self.change_state(unclean=True)
+        self.variables["deployment_components"] = ["binary", "config", "dns"]
+        self.write_binary(self.candidate_binary, True)
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("rollback was incomplete", self.output)
+        backups = list(self.database.parent.glob("*.dnsfilter-deploy-*"))
+        self.assertEqual(len(backups), 1, self.output)
+        self.assertIn(str(backups[0]), self.output)
+        with sqlite3.connect(backups[0]) as db:
+            self.assertEqual(db.execute("SELECT value FROM fixture").fetchone()[0], "original")
+        db.close()
+        self.assertFalse(self.state["running"])
+
+    def test_failed_upgrade_restores_database_and_preserves_candidate(self):
+        self.enable_database()
+        self.variables["deployment_components"] = ["binary", "config", "dns"]
+        self.write_binary(self.candidate_binary, True)
+        self.assertNotEqual(self.deploy(), 0, self.output)
+        self.assertIn("Previous deployment restored.", self.output)
+        preserved = list(self.database.parent.glob("dnsfilter.db.previous-*"))
+        self.assertEqual(len(preserved), 1, self.output)
+        for path, expected in [(self.database, "original"), (preserved[0], "failed candidate")]:
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT value FROM fixture").fetchone()[0], expected)
+            db.close()
+        self.assertEqual(list(self.database.parent.glob("*.dnsfilter-deploy-*")), [])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +24,8 @@ import (
 	"github.com/miekg/dns"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/dryaf/dnsfilter/internal/storage"
 )
 
 // Proxy is an interface that defines the behavior of the DNS filter service.
@@ -54,7 +58,7 @@ func (s *Stats) snapshot() Stats {
 	}
 }
 
-func (p *DNSFilter) metricsHandler() http.Handler {
+func (p *DNSFilter) metricsHandler(store *storage.Store) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -62,7 +66,15 @@ func (p *DNSFilter) metricsHandler() http.Handler {
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(p.stats.snapshot())
+		result := struct {
+			Stats
+			Database *storage.Metrics `json:"database,omitempty"`
+		}{Stats: p.stats.snapshot()}
+		if store != nil {
+			sample := store.Metrics()
+			result.Database = &sample
+		}
+		_ = json.NewEncoder(w).Encode(result)
 	})
 	return mux
 }
@@ -161,7 +173,7 @@ func (p *DNSFilter) Run() error {
 }
 
 // RunContext serves DNS until cancellation or a listener failure.
-func (p *DNSFilter) RunContext(parent context.Context) error {
+func (p *DNSFilter) RunContext(parent context.Context) (runErr error) {
 	if parent.Err() != nil {
 		return nil
 	}
@@ -188,15 +200,40 @@ func (p *DNSFilter) RunContext(parent context.Context) error {
 	defer udp.Close()
 
 	var metricsListener net.Listener
-	var metricsServer *http.Server
 	if p.Config.MetricsAddr != "" {
 		metricsListener, err = lc.Listen(parent, "tcp", p.Config.MetricsAddr)
 		if err != nil {
 			return fmt.Errorf("metrics listener failed: %w", err)
 		}
 		defer metricsListener.Close()
+	}
+
+	// No worker starts until every listener is bound and storage is ready.
+	var store *storage.Store
+	if cfg := p.Config.Database; cfg.Enabled {
+		if err = cfg.validate(); err != nil {
+			return err
+		}
+		store, err = storage.Open(parent, cfg.Path)
+		if err != nil {
+			return fmt.Errorf("open database: %w", err)
+		}
+		defer func() { runErr = errors.Join(runErr, store.Close()) }()
+	}
+	return p.serve(parent, tcp, udp, metricsListener, store)
+}
+
+type dnsListener struct {
+	name          string
+	server        *dns.Server
+	started, done chan struct{}
+}
+
+func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.PacketConn, metricsListener net.Listener, store *storage.Store) error {
+	var metricsServer *http.Server
+	if metricsListener != nil {
 		metricsServer = &http.Server{
-			Handler:           p.metricsHandler(),
+			Handler:           p.metricsHandler(store),
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      5 * time.Second,
 			IdleTimeout:       30 * time.Second,
@@ -204,6 +241,18 @@ func (p *DNSFilter) RunContext(parent context.Context) error {
 	}
 
 	g, ctx := errgroup.WithContext(parent)
+	if p.Cache != nil {
+		g.Go(func() error {
+			p.Cache.cleanupLoop(ctx, time.Minute)
+			return nil
+		})
+	}
+	if store != nil {
+		g.Go(func() error {
+			store.Maintain(ctx, p.Config.Database.CleanupInterval)
+			return nil
+		})
+	}
 	timeout := p.Config.RequestTimeout
 	if timeout == 0 {
 		timeout = 5 * time.Second
@@ -211,12 +260,7 @@ func (p *DNSFilter) RunContext(parent context.Context) error {
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		p.resolveRequest(ctx, w, r)
 	})
-	listeners := []struct {
-		name    string
-		server  *dns.Server
-		started chan struct{}
-		done    chan struct{}
-	}{
+	listeners := []dnsListener{
 		{"udp", &dns.Server{PacketConn: udp, UDPSize: dns.DefaultMsgSize, ReadTimeout: timeout, WriteTimeout: timeout, Handler: handler}, make(chan struct{}), make(chan struct{})},
 		{"tcp", &dns.Server{Listener: tcp, ReadTimeout: timeout, WriteTimeout: timeout, Handler: handler}, make(chan struct{}), make(chan struct{})},
 	}
@@ -248,28 +292,32 @@ func (p *DNSFilter) RunContext(parent context.Context) error {
 	}
 	g.Go(func() error {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		var shutdownErrors []error
-		if metricsServer != nil {
-			if err := metricsServer.Shutdown(shutdownCtx); err != nil {
-				_ = metricsServer.Close()
-				shutdownErrors = append(shutdownErrors, fmt.Errorf("metrics shutdown: %w", err))
-			}
-		}
-		for _, listener := range listeners {
-			// ShutdownContext must not race ahead of ActivateAndServe.
-			select {
-			case <-listener.started:
-				if err := listener.server.ShutdownContext(shutdownCtx); err != nil {
-					shutdownErrors = append(shutdownErrors, fmt.Errorf("%s shutdown: %w", listener.name, err))
-				}
-			case <-listener.done:
-			}
-		}
-		return errors.Join(shutdownErrors...)
+		return shutdownServers(metricsServer, listeners)
 	})
 	return g.Wait()
+}
+
+func shutdownServers(metricsServer *http.Server, listeners []dnsListener) error {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var shutdownErrors []error
+	if metricsServer != nil {
+		if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+			_ = metricsServer.Close()
+			shutdownErrors = append(shutdownErrors, fmt.Errorf("metrics shutdown: %w", err))
+		}
+	}
+	for _, listener := range listeners {
+		// ShutdownContext must not race ahead of ActivateAndServe.
+		select {
+		case <-listener.started:
+			if err := listener.server.ShutdownContext(shutdownCtx); err != nil {
+				shutdownErrors = append(shutdownErrors, fmt.Errorf("%s shutdown: %w", listener.name, err))
+			}
+		case <-listener.done:
+		}
+	}
+	return errors.Join(shutdownErrors...)
 }
 
 func (p *DNSFilter) Resolve(w dns.ResponseWriter, r *dns.Msg) {
@@ -562,12 +610,33 @@ func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary
 
 // Config Definitions
 
+// DatabaseConfig enables local state without changing the DNS lookup path.
+type DatabaseConfig struct {
+	Enabled         bool          `yaml:"enabled"`
+	Path            string        `yaml:"path"`
+	CleanupInterval time.Duration `yaml:"cleanup_interval"`
+}
+
+func (c DatabaseConfig) validate() error {
+	if c.Enabled || c.Path != "" {
+		if !filepath.IsAbs(c.Path) || filepath.Clean(c.Path) != c.Path || c.Path == "/" || strings.ContainsRune(c.Path, 0) {
+			return errors.New("database.path must be a clean absolute file path")
+		}
+	}
+	if c.CleanupInterval < 0 || (c.Enabled && c.CleanupInterval == 0) {
+		return errors.New("database.cleanup_interval must be positive")
+	}
+	return nil
+}
+
+// Config contains the DNS service settings and named upstream resolvers.
 type Config struct {
-	ListenAddr     string        `yaml:"listen_addr"`
-	MetricsAddr    string        `yaml:"metrics_addr"`
-	RequestTimeout time.Duration `yaml:"request_timeout"`
-	CacheSize      int           `yaml:"cache_size"`
-	AllowedClients []string      `yaml:"allowed_clients"`
+	Database       DatabaseConfig `yaml:"database"`
+	ListenAddr     string         `yaml:"listen_addr"`
+	MetricsAddr    string         `yaml:"metrics_addr"`
+	RequestTimeout time.Duration  `yaml:"request_timeout"`
+	CacheSize      int            `yaml:"cache_size"`
+	AllowedClients []string       `yaml:"allowed_clients"`
 	clientNetworks []*net.IPNet
 
 	FilterMalware bool `yaml:"filter_malware"`
@@ -578,14 +647,20 @@ type Config struct {
 	Whitelist []string             `yaml:"whitelist"`
 }
 
+// ConfigFromFile parses one YAML configuration with the service defaults.
 func ConfigFromFile(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("error reading config file: %w", err)
 	}
 
-	c := &Config{}
-	err = yaml.Unmarshal(data, c)
+	c := &Config{Database: DatabaseConfig{
+		Path:            "/var/lib/dnsfilter/dnsfilter.db",
+		CleanupInterval: time.Hour,
+	}}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	err = decoder.Decode(c)
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshalling config: %w", err)
 	}
@@ -593,9 +668,13 @@ func ConfigFromFile(path string) (*Config, error) {
 	return c, nil
 }
 
+// Validate checks the service settings and prepares client networks and DNS names.
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("config is required")
+	}
+	if err := c.Database.validate(); err != nil {
+		return err
 	}
 	if err := validateListenAddress(c.ListenAddr); err != nil {
 		return fmt.Errorf("invalid listen_addr: %w", err)
@@ -611,6 +690,30 @@ func (c *Config) Validate() error {
 	if c.CacheSize < 0 {
 		return errors.New("cache_size must be positive or zero for the default")
 	}
+	if err := c.validateResolvers(); err != nil {
+		return err
+	}
+	var networks []*net.IPNet
+	for _, cidr := range c.AllowedClients {
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return fmt.Errorf("invalid allowed_clients network %q: %w", cidr, err)
+		}
+		networks = append(networks, network)
+	}
+	c.clientNetworks = networks
+	// DNS name comparisons are case-insensitive; keep the client's wire name
+	// intact and canonicalize only the lookup keys.
+	for i, domain := range c.Whitelist {
+		if _, valid := dns.IsDomainName(domain); domain == "" || !valid {
+			return fmt.Errorf("invalid whitelist domain %q", domain)
+		}
+		c.Whitelist[i] = dns.CanonicalName(domain)
+	}
+	return nil
+}
+
+func (c *Config) validateResolvers() error {
 	primary := "resolver_unfiltered"
 	if c.FilterPorn {
 		primary = "resolver_anti_porn"
@@ -629,15 +732,6 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("required resolver %s is missing or null", name)
 		}
 	}
-	var networks []*net.IPNet
-	for _, cidr := range c.AllowedClients {
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			return fmt.Errorf("invalid allowed_clients network %q: %w", cidr, err)
-		}
-		networks = append(networks, network)
-	}
-	c.clientNetworks = networks
 	for name, resolver := range c.Resolvers {
 		if resolver == nil {
 			return fmt.Errorf("resolver %s must not be null", name)
@@ -645,14 +739,6 @@ func (c *Config) Validate() error {
 		if err := resolver.LoadAndValidate(false); err != nil {
 			return fmt.Errorf("resolver %s failed validation: %w", name, err)
 		}
-	}
-	// DNS name comparisons are case-insensitive; keep the client's wire name
-	// intact and canonicalize only the lookup keys.
-	for i, domain := range c.Whitelist {
-		if _, valid := dns.IsDomainName(domain); domain == "" || !valid {
-			return fmt.Errorf("invalid whitelist domain %q", domain)
-		}
-		c.Whitelist[i] = dns.CanonicalName(domain)
 	}
 	return nil
 }

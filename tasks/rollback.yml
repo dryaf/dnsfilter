@@ -19,6 +19,12 @@
   when: deployment_activation_attempted and deployment_previous_service | length == 0
   changed_when: false
 
+- name: Restore SQLite with the candidate binary before replacing it
+  become_user: "{{ service_user }}"
+  command:
+    argv: ["{{ target_bin }}", -configFile, "{{ target_config }}", -restoreDatabase, "{{ deployment_database_backup }}"]
+  when: deployment_database_backup | length > 0
+
 - name: Prepare previous files alongside their destinations
   command:
     argv:
