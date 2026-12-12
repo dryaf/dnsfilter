@@ -85,22 +85,26 @@ func (c *Config) defaultAds() string {
 }
 
 func (p *DNSFilter) plan(name string, ip netip.Addr) lookupPlan {
-	snapshot := p.manager.Load().Snapshot()
+	return p.Config.planAt(p.manager.Load().Snapshot(), name, ip, p.now().Unix())
+}
+
+func (c *Config) planAt(snapshot *policy.Snapshot, name string, ip netip.Addr, now int64) lookupPlan {
 	sel := snapshot.Select(ip)
-	cfg := p.Config
-	pl := lookupPlan{snapshot: snapshot, profile: sel, primary: sel.Primary, mode: sel.Ads, whitelist: cfg.whitelisted(name)}
+	pl := lookupPlan{snapshot: snapshot, profile: sel, primary: sel.Primary, mode: sel.Ads, whitelist: name != "" && c.whitelisted(name)}
 	if pl.whitelist {
 		pl.primary, pl.mode = "unfiltered", "off"
 		return pl
 	}
 	if pl.primary == "" || pl.primary == "inherit" {
-		pl.primary = cfg.defaultPrimary()
+		pl.primary = c.defaultPrimary()
 	}
 	if pl.mode == "" || pl.mode == "inherit" {
-		pl.mode = cfg.defaultAds()
+		pl.mode = c.defaultAds()
 	}
 	pl.public = pl.mode == "local" || pl.mode == "hybrid"
-	pl.decision = snapshot.MatchProfile(name, pl.public, p.now().Unix(), sel)
+	if name != "" {
+		pl.decision = snapshot.MatchProfile(name, pl.public, now, sel)
+	}
 	pl.ads = (pl.mode == "upstream" || pl.mode == "hybrid") && pl.decision.Action != "allow"
 	return pl
 }
@@ -190,6 +194,7 @@ func (p *DNSFilter) finish(req *dns.Msg, result resolution, pl lookupPlan) (reso
 		}
 		block := p.local(req, deny, expiry)
 		block.cached = result.cached
+		block.decision.alias = true
 		for _, source := range result.decision.matches {
 			block.decision.match(source)
 		}

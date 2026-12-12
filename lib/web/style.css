@@ -115,3 +115,72 @@ textarea {
 details { margin: 16px 0 }
 summary { color: var(--accent); cursor: pointer; font-weight: 600 }
 details pre { max-height: 22rem; overflow: auto; padding: 12px; background: #f3f6f9 }
+
+.editor [hidden] { display: none }
+.editor, .editor h1, .editor input, .editor select { min-width: 0; overflow-wrap: anywhere }
+.editor h3 { margin: 0; font-size: 17px; letter-spacing: -.3px }
+.editor button:disabled { cursor: not-allowed; opacity: .65 }
+.editor .danger, .editor .caution { color: #983d17 }
+.eyebrow { color: var(--accent); font-weight: 650; font-size: 13px; margin-bottom: 6px }
+.actions, .spread { display: flex; flex-wrap: wrap; gap: 10px; align-items: center }
+.spread { justify-content: space-between }
+.actions { margin-top: 16px }
+.heading .actions { margin-top: 0 }
+.count, .neutral { color: var(--muted); font-weight: 600; background: #edf2f7; border-radius: 6px; padding: 2px 8px; font-size: 13px; vertical-align: middle }
+.notice { padding: 14px 18px; border-radius: 10px; margin: 0 0 18px; font-size: 15px; overflow-wrap: anywhere }
+.notice p { color: inherit; margin-top: 2px }
+.warning { background: #fff1d7; color: #78440a }
+.draft { background: #dff3ef; color: #14544c }
+.profile-layout { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) }
+.profile-layout section + section { margin: 0 }
+.entry, .profile-item { border-top: 1px solid var(--edge); padding-top: 18px; margin-top: 18px }
+.nested { margin-left: 12px; border-left: 3px solid #bee2dd; padding: 12px 0 0 14px }
+.entry p { margin-top: 3px }
+.profile-item details { margin: 12px 0 0; font-size: 14px }
+.profile-item summary, .editor summary { padding: 6px 0 }
+.editor .empty button, .add-net { margin-top: 16px }
+.editor .edit-panel { max-width: 670px }
+.edit-panel > label { display: block; margin-top: 16px }
+.edit-panel > label:first-of-type { margin-top: 0 }
+.edit-panel > label.check { display: flex }
+.editor fieldset { min-width: 0; margin: 18px 0 0; padding: 6px 15px; border-radius: 9px; border: 1px solid var(--edge) }
+.editor fieldset p { margin: 2px 0 8px }
+.editor legend { font-size: 14px; font-weight: 650 }
+.editor .choices { margin: 0 }
+.choices label { display: inline-flex; margin-right: 20px }
+.editor .check input { flex-shrink: 0; margin: 0 }
+.diff { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; border-top: 1px solid var(--edge); padding: 12px 0; font-size: 14px }
+.titles { color: var(--muted); margin-top: 14px; border: 0; padding-bottom: 6px }
+.trials { margin: 18px 0 0; grid-template-columns: 1fr 1fr; align-items: stretch }
+.trials > div { background: #f3f6f9; padding: 16px; border-radius: 10px; min-width: 0 }
+.trials > div + div { background: #e8f4f2 }
+.commit { margin: 20px 0 36px }
+.editor [id] { scroll-margin-top: 18px }
+.why { margin: 6px 0 0 }
+.why summary { padding: 4px 0 }
+.why p { font-size: 14px }
+@media (max-width: 760px) {
+  .profile-layout, .trials, .diff { grid-template-columns: 1fr }
+  .diff { gap: 5px }
+  .titles { display: none }
+  .diff span::before { content: "Saved · "; font-weight: 600 }
+  .diff span:last-child::before { content: "Proposed · " }
+  .editor input, .editor select { font-size: 16px }
+  .editor .actions { gap: 8px }
+  .editor button { padding: 9px 12px }
+}
+
+.events td { vertical-align: top }
+@media (max-width: 560px) {
+  .events, .events tbody { display: block }
+  .events thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  .events tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; border-top: 1px solid var(--edge); padding: 10px 0 }
+  .events td { display: block; border: 0; font-size: 14px; padding: 4px 8px }
+  .events td:nth-child(2) { grid-row: 2; grid-column: 1/-1 }
+  .events td:last-child::after { content: " UTC"; font-size: 12px }
+  .events .mono { font-weight: 600 }
+  .why summary { padding: 9px 0 }
+  .stats.impact { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px }
+  .stats.impact div { padding: 10px 6px; font-size: 12px; text-align: center; overflow-wrap: anywhere }
+  .stats.impact strong { font-size: 24px }
+}

@@ -24,6 +24,7 @@ type decision struct {
 	source  string
 	matches []string
 	ede     uint16
+	alias   bool
 }
 
 type resolution struct {

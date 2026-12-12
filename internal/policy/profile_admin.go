@@ -22,10 +22,13 @@ const MaxProfileBytes = 64 << 10
 // Profiles returns a detached copy suitable for editing. Expired rules stay
 // inactive even when the periodic database cleanup has not run.
 func (s *Snapshot) Profiles() ProfileSet {
+	return s.copyProfiles(time.Now().Unix())
+}
+
+func (s *Snapshot) copyProfiles(now int64) ProfileSet {
 	doc := s.profiles.document
 	doc.Profiles = slices.Clone(doc.Profiles)
 	doc.Assignments = slices.Clone(doc.Assignments)
-	now := time.Now().Unix()
 	for i := range doc.Profiles {
 		p := &doc.Profiles[i]
 		p.Lists = slices.Clone(p.Lists)
@@ -143,30 +146,52 @@ func (v *ProfilePreview) compare(old, next *profileIndex) {
 // PreviewProfiles never publishes or writes to SQLite. Snapshot references
 // stay valid while another writer commits. Apply rechecks the edit revision.
 func (m *Manager) PreviewProfiles(raw string) (ProfilePreview, error) {
-	v, _, err := m.prepareProfiles(raw)
-	return v, err
+	v, err := m.ReviewProfiles(raw)
+	return v.ProfilePreview, err
 }
 
-func (m *Manager) prepareProfiles(raw string) (ProfilePreview, ProfileSet, error) {
+// ProfileReview holds two immutable views of the same gateway revision.
+// They share global rules and lists. Only the proposed profile index differs.
+type ProfileReview struct {
+	ProfilePreview
+	Saved, Proposed *Snapshot
+	Masked          []string
+}
+
+// Draft returns a detached copy, including expired rules so they can be
+// corrected explicitly without moving the index of another rule.
+func (v ProfileReview) Draft() ProfileSet {
+	return v.Proposed.copyProfiles(0)
+}
+
+// ReviewProfiles compiles an isolated candidate for side-by-side diagnostics.
+func (m *Manager) ReviewProfiles(raw string) (ProfileReview, error) {
 	m.mu.Lock()
-	old := m.Snapshot().profiles
+	saved := m.Snapshot()
+	old := saved.profiles
 	sources := m.sources
-	v := ProfilePreview{Revision: m.settings.Revision, Enabled: m.options.Enabled}
+	v := ProfileReview{Saved: saved, ProfilePreview: ProfilePreview{Revision: m.settings.Revision, Enabled: m.options.Enabled}}
 	m.mu.Unlock()
 	doc, err := decodeProfiles(raw)
 	if err != nil {
-		return v, doc, err
+		return v, err
 	}
 	// Staging with routing turned off still requires valid resolver references.
 	opts := m.options
 	opts.Enabled = true
+	original := slices.Clone(doc.Assignments)
 	next, err := compileProfiles(doc, opts, sources, old)
 	if err != nil {
-		return v, doc, err
+		return v, err
+	}
+	for i, a := range original {
+		if a.CIDR != doc.Assignments[i].CIDR {
+			v.Masked = append(v.Masked, a.CIDR+" → "+doc.Assignments[i].CIDR)
+		}
 	}
 	v.Document, err = doc.YAML()
 	if err != nil {
-		return v, doc, err
+		return v, err
 	}
 	// The SQLite revision does not change on a YAML-only restart. Include
 	// the actual routing switch (not the forced-on validation options).
@@ -178,11 +203,30 @@ func (m *Manager) prepareProfiles(raw string) (ProfilePreview, ProfileSet, error
 		BlockTTL time.Duration
 	}{v.Revision, v.Document, m.options, m.config.Mode, m.config.BlockTTL})
 	if err != nil {
-		return v, doc, err
+		return v, err
 	}
 	v.Checksum = fmt.Sprintf("%x", sha256.Sum256(approval))
 	v.compare(old, next)
-	return v, doc, nil
+	next.enabled = v.Enabled
+	proposed := *saved
+	proposed.profiles = next
+	v.Proposed = &proposed
+	return v, nil
+}
+
+// ErrExpiredProfileRule prevents applying a draft whose temporary protection lapsed.
+var ErrExpiredProfileRule = errors.New("profile rule expired")
+
+// CheckExpiry rejects stale absolute deadlines without extending a rule.
+func (v ProfileReview) CheckExpiry(now time.Time) error {
+	for _, p := range v.Proposed.profiles.document.Profiles {
+		for _, rule := range p.Rules {
+			if rule.Expires != 0 && rule.Expires <= now.Unix() {
+				return fmt.Errorf("%w in %s for %s", ErrExpiredProfileRule, p.ID, rule.Domain)
+			}
+		}
+	}
+	return nil
 }
 
 // ApplyProfiles commits all profiles, assignments and rules together.
@@ -190,7 +234,7 @@ func (m *Manager) ApplyProfiles(ctx context.Context, raw string, expected int64,
 	if expected <= 0 || expected != m.Settings().Revision {
 		return ErrConflict
 	}
-	v, doc, err := m.prepareProfiles(raw)
+	v, err := m.ReviewProfiles(raw)
 	if err != nil {
 		return err
 	}
@@ -198,7 +242,10 @@ func (m *Manager) ApplyProfiles(ctx context.Context, raw string, expected int64,
 		return ErrConflict
 	}
 	return m.commit(ctx, expected, profilesOnly, func(tx *sql.Tx) error {
-		return replaceProfiles(ctx, tx, doc)
+		if err := v.CheckExpiry(time.Now()); err != nil {
+			return err
+		}
+		return replaceProfiles(ctx, tx, v.Proposed.profiles.document)
 	})
 }
 

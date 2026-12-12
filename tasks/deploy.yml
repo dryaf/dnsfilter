@@ -62,245 +62,242 @@
         fail_msg: Enable wg0 and deploy with WG=yes before activating the dashboard.
       when: deployment_web | length > 0
 
-    - name: Check database compatibility and free space before changing the host
-      command:
-        argv: ["{{ deployment_validator }}", -checkDatabase, -configFile, "{{ deployment_stage.path }}/config.yml"]
-      when: deployment_database_path | length > 0
-      changed_when: false
+    - name: Check the target gateway before live changes
+      import_tasks: preflight.yml
 
-    - name: Inspect previous files without following symlinks
-      stat:
-        path: "{{ item.path }}"
-        follow: false
-      loop: "{{ deployment_files }}"
-      register: deployment_previous_files
-
-    - name: Preserve previous files, symlinks, ownership and capabilities
-      command:
-        argv: [cp, -a, --, "{{ item.item.path }}", "{{ deployment_stage.path }}/previous-{{ item.item.name }}"]
-      loop: "{{ deployment_previous_files.results }}"
-      when: item.stat.exists
-      changed_when: false
-
-    - name: Inspect previous service states
-      service_facts:
-
-    - name: Remember previous service states
-      set_fact:
-        deployment_previous_service: "{{ ansible_facts.services.get(service_name + '.service', {}) }}"
-        deployment_previous_resolved: "{{ ansible_facts.services.get('systemd-resolved.service', {}) }}"
-
-    - name: Mark start of live changes
-      set_fact:
-        deployment_live_changes: true
-
-    - name: Bootstrap DNS for package installation
-      copy:
-        content: "nameserver 1.1.1.1\n"
-        dest: "{{ target_resolv_conf }}"
-        mode: "0644"
-      when: "'bootstrap' in deployment_components"
-
-    - name: Install required system packages
-      package:
-        # setfacl lets a non-root SSH account run snapshot tasks as the service user.
-        name: "{{ ['ufw', 'libcap2-bin'] + (['acl'] if deployment_database_path else []) }}"
-        state: present
-        update_cache: yes
-      when: "'bootstrap' in deployment_components"
-
-    - name: Create service group
-      group:
-        name: "{{ service_group }}"
-        state: present
-      when: "'setup' in deployment_components"
-
-    - name: Create service user
-      user:
-        name: "{{ service_user }}"
-        group: "{{ service_group }}"
-        system: yes
-        shell: /bin/false
-        create_home: no
-      when: "'setup' in deployment_components"
-
-    - name: Provision the dedicated database directory only when enabled
-      file:
-        path: "{{ target_state_dir }}"
-        state: directory
-        owner: "{{ service_user }}"
-        group: "{{ service_group }}"
-        mode: "0700"
-        follow: false
-      when: deployment_database_path | length > 0 and deployment_database_path | dirname == target_state_dir
-
-    - name: Stop conflicting system resolver
-      systemd:
-        name: systemd-resolved
-        state: stopped
-        enabled: no
-      when: "'system' in deployment_components and deployment_previous_resolved | length > 0"
-
-    - name: Prepare new binary for atomic replacement
-      copy:
-        src: "{{ deployment_stage.path }}/candidate"
-        dest: "{{ deployment_stage.path }}/install"
-        remote_src: true
-        owner: root
-        group: root
-        mode: "0755"
-      when: "'binary' in deployment_components"
-
-    - name: Grant privileged DNS port capability before activation
-      command:
-        argv: [setcap, "cap_net_bind_service=+ep", "{{ deployment_stage.path }}/install"]
-      when: "'binary' in deployment_components"
-
-    - name: Atomically activate new binary
-      command:
-        argv: [mv, -Tf, --, "{{ deployment_stage.path }}/install", "{{ target_bin }}"]
-      when: "'binary' in deployment_components"
-
-    - name: Activate validated configuration
-      copy:
-        src: "{{ deployment_stage.path }}/config.yml"
-        dest: "{{ target_config }}"
-        remote_src: true
-        owner: root
-        group: "{{ service_group }}"
-        mode: "0640"
-      when: "'config' in deployment_components"
-
-    - name: Install or update managed systemd unit
-      template:
-        src: "{{ playbook_dir }}/templates/dns-filter.service.j2"
-        dest: "{{ target_service_file }}"
-        owner: root
-        group: root
-        mode: "0644"
-      when: "'binary' in deployment_components"
-
-    - name: Configure WireGuard DNS firewall rules
-      community.general.ufw:
-        rule: allow
-        direction: in
-        interface: wg0
-        port: "53"
-        proto: "{{ item }}"
-      loop: [udp, tcp]
-      when: "'firewall' in deployment_components and wg_enabled | bool"
-
-    - name: Check the installed service dependency before web activation
-      command:
-        argv: [grep, -Fx, "Requires=wg-quick@wg0.service", "{{ target_service_file }}"]
-      when: deployment_web | length > 0
-      changed_when: false
-
-    - name: Stage the UFW reconciler
-      copy:
-        src: "{{ playbook_dir }}/tasks/web_firewall.py"
-        dest: "{{ deployment_stage.path }}/web_firewall.py"
-        mode: "0600"
-
-    - name: Enable restoration of managed web rules on failure
-      set_fact:
-        deployment_web_prepared: true
-
-    - name: Restrict incoming dashboard traffic to wg0 before starting
-      command:
-        argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'prepare'] + deployment_web }}"
-      register: web_prepare
-      changed_when: "'changed' in web_prepare.stdout"
-
-    - name: Mark service activation attempt
-      set_fact:
-        deployment_activation_attempted: true
-
-    - name: Prepare SQLite rollback for a binary upgrade
-      when: deployment_database_path | length > 0 and 'binary' in deployment_components
+    - name: Activate only after a successful gateway check
+      when: not (deployment_preflight_only | default(false) | bool)
       block:
-        - name: Check for existing persistent state
+        - name: Inspect previous files without following symlinks
           stat:
-            path: "{{ deployment_database_path }}"
-            get_checksum: false
-          register: deployment_database_file
+            path: "{{ item.path }}"
+            follow: false
+          loop: "{{ deployment_files }}"
+          register: deployment_previous_files
 
-        - name: Quiesce the current database writer
+        - name: Preserve previous files, symlinks, ownership and capabilities
+          command:
+            argv: [cp, -a, --, "{{ item.item.path }}", "{{ deployment_stage.path }}/previous-{{ item.item.name }}"]
+          loop: "{{ deployment_previous_files.results }}"
+          when: item.stat.exists
+          changed_when: false
+
+        - name: Inspect previous service states
+          service_facts:
+
+        - name: Remember previous service states
+          set_fact:
+            deployment_previous_service: "{{ ansible_facts.services.get(service_name + '.service', {}) }}"
+            deployment_previous_resolved: "{{ ansible_facts.services.get('systemd-resolved.service', {}) }}"
+
+        - name: Mark start of live changes
+          set_fact:
+            deployment_live_changes: true
+
+        - name: Bootstrap DNS for package installation
+          copy:
+            content: "nameserver 1.1.1.1\n"
+            dest: "{{ target_resolv_conf }}"
+            mode: "0644"
+          when: "'bootstrap' in deployment_components"
+
+        - name: Install required system packages
+          package:
+            # setfacl lets a non-root SSH account run snapshot tasks as the service user.
+            name: "{{ ['ufw', 'libcap2-bin'] + (['acl'] if deployment_database_path else []) }}"
+            state: present
+            update_cache: yes
+          when: "'bootstrap' in deployment_components"
+
+        - name: Create service group
+          group:
+            name: "{{ service_group }}"
+            state: present
+          when: "'setup' in deployment_components"
+
+        - name: Create service user
+          user:
+            name: "{{ service_user }}"
+            group: "{{ service_group }}"
+            system: yes
+            shell: /bin/false
+            create_home: no
+          when: "'setup' in deployment_components"
+
+        - name: Provision the dedicated database directory only when enabled
+          file:
+            path: "{{ target_state_dir }}"
+            state: directory
+            owner: "{{ service_user }}"
+            group: "{{ service_group }}"
+            mode: "0700"
+            follow: false
+          when: deployment_database_path | length > 0 and deployment_database_path | dirname == target_state_dir
+
+        - name: Stop conflicting system resolver
+          systemd:
+            name: systemd-resolved
+            state: stopped
+            enabled: no
+          when: "'system' in deployment_components and deployment_previous_resolved | length > 0"
+
+        - name: Prepare new binary for atomic replacement
+          copy:
+            src: "{{ deployment_stage.path }}/candidate"
+            dest: "{{ deployment_stage.path }}/install"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0755"
+          when: "'binary' in deployment_components"
+
+        - name: Grant privileged DNS port capability before activation
+          command:
+            argv: [setcap, "cap_net_bind_service=+ep", "{{ deployment_stage.path }}/install"]
+          when: "'binary' in deployment_components"
+
+        - name: Atomically activate new binary
+          command:
+            argv: [mv, -Tf, --, "{{ deployment_stage.path }}/install", "{{ target_bin }}"]
+          when: "'binary' in deployment_components"
+
+        - name: Activate validated configuration
+          copy:
+            src: "{{ deployment_stage.path }}/config.yml"
+            dest: "{{ target_config }}"
+            remote_src: true
+            owner: root
+            group: "{{ service_group }}"
+            mode: "0640"
+          when: "'config' in deployment_components"
+
+        - name: Install or update managed systemd unit
+          template:
+            src: "{{ playbook_dir }}/templates/dns-filter.service.j2"
+            dest: "{{ target_service_file }}"
+            owner: root
+            group: root
+            mode: "0644"
+          when: "'binary' in deployment_components"
+
+        - name: Configure WireGuard DNS firewall rules
+          community.general.ufw:
+            rule: allow
+            direction: in
+            interface: wg0
+            port: "53"
+            proto: "{{ item }}"
+          loop: [udp, tcp]
+          when: "'firewall' in deployment_components and wg_enabled | bool"
+
+        - name: Check the installed service dependency before web activation
+          command:
+            argv: [grep, -Fx, "Requires=wg-quick@wg0.service", "{{ target_service_file }}"]
+          when: deployment_web | length > 0
+          changed_when: false
+
+        - name: Enable restoration of managed web rules on failure
+          set_fact:
+            deployment_web_prepared: true
+
+        - name: Restrict incoming dashboard traffic to wg0 before starting
+          command:
+            argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'prepare'] + deployment_web }}"
+          register: web_prepare
+          changed_when: "'changed' in web_prepare.stdout"
+
+        - name: Mark service activation attempt
+          set_fact:
+            deployment_activation_attempted: true
+
+        - name: Prepare SQLite rollback for a binary upgrade
+          when: deployment_database_path | length > 0 and 'binary' in deployment_components
+          block:
+            - name: Check for existing persistent state
+              stat:
+                path: "{{ deployment_database_path }}"
+                get_checksum: false
+              register: deployment_database_file
+
+            - name: Quiesce the current database writer
+              systemd:
+                name: "{{ service_name }}"
+                state: stopped
+              when: deployment_database_file.stat.exists and deployment_previous_service.state | default('') == 'running'
+
+            - name: Create a verified private SQLite snapshot as the service user
+              become_user: "{{ service_user }}"
+              command:
+                argv: ["{{ target_bin }}", -configFile, "{{ target_config }}", -backupDatabase, "{{ deployment_database_path }}.{{ deployment_stage.path | basename }}"]
+              when: deployment_database_file.stat.exists
+
+            - name: Record snapshot only after successful verification
+              set_fact:
+                deployment_database_backup: "{{ deployment_database_path }}.{{ deployment_stage.path | basename }}"
+              when: deployment_database_file.stat.exists
+
+        - name: Activate service before checking DNS
           systemd:
             name: "{{ service_name }}"
-            state: stopped
-          when: deployment_database_file.stat.exists and deployment_previous_service.state | default('') == 'running'
+            state: "{{ 'restarted' if ('binary' in deployment_components or 'config' in deployment_components) else 'started' }}"
+            enabled: yes
+            daemon_reload: yes
 
-        - name: Create a verified private SQLite snapshot as the service user
-          become_user: "{{ service_user }}"
+        - name: Verify DNS over both UDP and TCP
           command:
-            argv: ["{{ target_bin }}", -configFile, "{{ target_config }}", -backupDatabase, "{{ deployment_database_path }}.{{ deployment_stage.path | basename }}"]
-          when: deployment_database_file.stat.exists
+            argv: ["{{ target_bin }}", -checkDNS, "{{ deployment_probe_address }}"]
+          register: deployment_probe
+          until: deployment_probe.rc == 0
+          retries: "{{ deployment_probe_retries }}"
+          delay: "{{ deployment_probe_delay }}"
+          changed_when: false
 
-        - name: Record snapshot only after successful verification
+        - name: Verify web sockets without reading peer activity
+          wait_for:
+            host: "{{ item.rsplit(':', 1)[0] | trim('[]') }}"
+            port: "{{ item.rsplit(':', 1)[1] | int }}"
+            timeout: 5
+          loop: "{{ deployment_web }}"
+
+        - name: Retire obsolete managed web rules after activation
+          command:
+            argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'finalize'] + deployment_web }}"
+          register: web_finalize
+          changed_when: "'changed' in web_finalize.stdout"
+
+        - name: Verify loopback port 53 before selecting local system DNS
+          command:
+            argv: ["{{ target_bin }}", -checkDNS, "127.0.0.1:53"]
+          when: "'dns' in deployment_components and use_local_dns | bool"
+          changed_when: false
+
+        - name: Verify that this service remains active after DNS checks
+          systemd:
+            name: "{{ service_name }}"
+          register: deployment_service_status
+          failed_when: >-
+            deployment_service_status.status.ActiveState | default('') != 'active'
+            or deployment_service_status.status.SubState | default('') != 'running'
+          changed_when: false
+
+        - name: Configure system DNS only after successful DNS checks
+          copy:
+            content: "{{ 'nameserver 127.0.0.1\n' if use_local_dns | bool else 'nameserver 1.1.1.2\n' }}"
+            dest: "{{ target_resolv_conf }}"
+            mode: "0644"
+          when: "'dns' in deployment_components"
+
+        - name: Mark successful deployment
           set_fact:
-            deployment_database_backup: "{{ deployment_database_path }}.{{ deployment_stage.path | basename }}"
-          when: deployment_database_file.stat.exists
-
-    - name: Activate service before checking DNS
-      systemd:
-        name: "{{ service_name }}"
-        state: "{{ 'restarted' if ('binary' in deployment_components or 'config' in deployment_components) else 'started' }}"
-        enabled: yes
-        daemon_reload: yes
-
-    - name: Verify DNS over both UDP and TCP
-      command:
-        argv: ["{{ target_bin }}", -checkDNS, "{{ deployment_probe_address }}"]
-      register: deployment_probe
-      until: deployment_probe.rc == 0
-      retries: "{{ deployment_probe_retries }}"
-      delay: "{{ deployment_probe_delay }}"
-      changed_when: false
-
-    - name: Verify web sockets without reading peer activity
-      wait_for:
-        host: "{{ item.rsplit(':', 1)[0] | trim('[]') }}"
-        port: "{{ item.rsplit(':', 1)[1] | int }}"
-        timeout: 5
-      loop: "{{ deployment_web }}"
-
-    - name: Retire obsolete managed web rules after activation
-      command:
-        argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'finalize'] + deployment_web }}"
-      register: web_finalize
-      changed_when: "'changed' in web_finalize.stdout"
-
-    - name: Verify loopback port 53 before selecting local system DNS
-      command:
-        argv: ["{{ target_bin }}", -checkDNS, "127.0.0.1:53"]
-      when: "'dns' in deployment_components and use_local_dns | bool"
-      changed_when: false
-
-    - name: Verify that this service remains active after DNS checks
-      systemd:
-        name: "{{ service_name }}"
-      register: deployment_service_status
-      failed_when: >-
-        deployment_service_status.status.ActiveState | default('') != 'active'
-        or deployment_service_status.status.SubState | default('') != 'running'
-      changed_when: false
-
-    - name: Configure system DNS only after successful DNS checks
-      copy:
-        content: "{{ 'nameserver 127.0.0.1\n' if use_local_dns | bool else 'nameserver 1.1.1.2\n' }}"
-        dest: "{{ target_resolv_conf }}"
-        mode: "0644"
-      when: "'dns' in deployment_components"
-
-    - name: Mark successful deployment
-      set_fact:
-        deployment_succeeded: true
+            deployment_succeeded: true
 
   rescue:
     - name: Remember deployment error
       set_fact:
-        deployment_failure: "{{ ansible_failed_result.msg | default('deployment task failed') }}"
+        deployment_failure: >-
+            {{ ansible_failed_task.name }}.
+            {{ ansible_failed_result.stderr | default('') | trim
+               or ansible_failed_result.msg | default('deployment task failed') }}
 
     - name: Restore previous deployment after live changes
       when: deployment_live_changes | bool

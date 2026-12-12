@@ -85,7 +85,9 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 		return
 	case "/profiles":
 		d.profileEditor(&v)
-		v.Document, err = m.Snapshot().Profiles().YAML()
+		doc := m.Snapshot().Profiles()
+		v.Document, err = doc.YAML()
+		v.overview(doc, d.proxy.Config)
 	case "/diagnostics", "/diagnose":
 		v.Tab = "/diagnostics"
 		if r.Method == http.MethodPost {

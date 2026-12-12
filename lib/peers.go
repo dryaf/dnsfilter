@@ -18,6 +18,50 @@ type blockedEvent struct {
 	Domain, Reason string
 	Inferred       bool
 	EDE            uint16
+	Cause          blockCause
+	Alias          bool
+}
+
+// Keep only lookup-time evidence. A subsequent policy edit must never
+// change the explanation, and the alias target is never recorded here.
+type blockCause uint8
+
+const (
+	upstreamBlock blockCause = iota
+	globalBlock
+	profileBlock
+	listBlock
+	possibleBlock
+)
+
+func causeOf(d decision) blockCause {
+	switch {
+	case d.outcome == inferred:
+		return possibleBlock
+	case d.source == "profile-rule":
+		return profileBlock
+	case d.source == "custom":
+		return globalBlock
+	case strings.HasPrefix(d.source, "list:"):
+		return listBlock
+	default:
+		return upstreamBlock
+	}
+}
+
+func (e blockedEvent) Explanation() string {
+	switch e.Cause {
+	case profileBlock:
+		return "A rule for your network blocked this domain."
+	case globalBlock:
+		return "A rule for everyone on this gateway blocked this domain."
+	case listBlock:
+		return "This domain matched a blocklist used by your network."
+	case possibleBlock:
+		return "The DNS provider returned an unspecified address without a filtering code. This may indicate a block, but the reason is uncertain."
+	default:
+		return "The DNS provider explicitly reported filtering this request. It did not supply a verified reason category."
+	}
 }
 
 type peerSnapshot struct {
@@ -125,7 +169,7 @@ func (s *peerStore) record(ip netip.Addr, name string, d decision) {
 	if len(entry.Events) >= s.cfg.Dashboard.HistorySize {
 		entry.Events = slices.Delete(entry.Events, 0, 1)
 	}
-	entry.Events = append(entry.Events, blockedEvent{At: now, Domain: strings.TrimSuffix(name, "."), Reason: strings.Join(labels, ", "), Inferred: d.outcome == inferred, EDE: d.ede})
+	entry.Events = append(entry.Events, blockedEvent{At: now, Domain: strings.TrimSuffix(name, "."), Reason: strings.Join(labels, ", "), Inferred: d.outcome == inferred, EDE: d.ede, Cause: causeOf(d), Alias: d.alias})
 }
 
 func (s *peerStore) snapshot(ip netip.Addr) peerSnapshot {

@@ -346,3 +346,47 @@ func TestProfileOnlyFeedLifecycle(t *testing.T) {
 		t.Fatal("failed scope change published")
 	}
 }
+
+func TestIsolatedProfileReview(t *testing.T) {
+	m := profileManager(t)
+	publishProfiles(t, m, exampleProfiles)
+	current := m.Snapshot()
+	revision := m.Settings().Revision
+	candidate := strings.Replace(exampleProfiles, "profile: default", "profile: family", 1)
+	review, err := m.ReviewProfiles(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := netip.MustParseAddr("10.1.2.3")
+	if review.Saved != current || review.Proposed == current || review.Saved.Select(address).ID != "default" || review.Proposed.Select(address).ID != "family" {
+		t.Fatal("expected a detached comparison")
+	}
+	draft := review.Draft()
+	draft.Profiles[0].Rules[0].Action = "allow"
+	draft.Assignments[0].CIDR = ""
+	if review.Draft().Profiles[0].Rules[0].Action != "deny" || review.Draft().Assignments[0].CIDR != "10.0.0.0/8" {
+		t.Fatal("edit mutated frozen candidate")
+	}
+	if len(review.Masked) != 1 || review.Saved.Generation != review.Proposed.Generation || revision != m.Settings().Revision || current != m.Snapshot() {
+		t.Fatal("review must not publish")
+	}
+	cli, err := m.PreviewProfiles(review.Document)
+	if err != nil || cli.Checksum != review.Checksum {
+		t.Fatal("CLI and web previews disagree", err)
+	}
+}
+
+func TestProfileReviewExpiryAtCommit(t *testing.T) {
+	m := profileManager(t)
+	stale := strings.Replace(exampleProfiles, "action: deny", "action: deny, expires_unix: 1", 1)
+	v, err := m.ReviewProfiles(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.ApplyProfiles(t.Context(), v.Document, v.Revision, v.Checksum); !errors.Is(err, ErrExpiredProfileRule) {
+		t.Fatal("expired change was not rejected", err)
+	}
+	if m.Settings().Revision != v.Revision || m.Snapshot() != v.Saved {
+		t.Fatal("expired change advanced revision")
+	}
+}

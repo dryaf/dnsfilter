@@ -44,11 +44,14 @@ def reconcile(mode, addresses, snapshot):
         return False
     if not addresses and not Path(UFW).exists() and mode != "restore":
         return False
-    old, other, _ = inspect()
-    if mode == "prepare":
+    if addresses and mode in ("prepare", "check") and not Path(UFW).exists():
+        raise RuntimeError("Install and enable UFW with SSH access before deploying the dashboard")
+    old, other, order = inspect()
+    if mode in ("prepare", "check"):
         if addresses and "Status: active" not in ufw("status").splitlines():
             raise RuntimeError("Enable UFW with SSH access before deploying the dashboard")
-        snapshot.write_text(json.dumps(old))
+        if mode == "prepare":
+            snapshot.write_text(json.dumps(old))
     if mode == "restore":
         desired = [tuple(rule) for rule in json.loads(snapshot.read_text())]
     else:
@@ -58,6 +61,12 @@ def reconcile(mode, addresses, snapshot):
             desired.extend(rule for rule in old if rule not in desired)
     if other.intersection(old) or other.intersection(desired):
         raise RuntimeError("An unmanaged rule overlaps a dashboard rule")
+    if mode == "check":
+        for addr in addresses:
+            allow, deny = rules(addr)
+            if deny in old and allow in old and order.index(allow) > order.index(deny):
+                raise RuntimeError("The WireGuard allow must precede the dashboard deny")
+        return False
     for rule in reversed(desired):
         if rule not in old:
             ufw("insert", "1", *rule, "comment", TAG)

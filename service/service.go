@@ -57,10 +57,14 @@ func runMain(args []string) error {
 	configFile := flags.String("configFile", "", "Provide a yaml file.")
 	listenAddr := flags.String("listenAddress", "", "sample: 127.0.0.1:5300, this overrides the one in the config")
 	svcFlag := flags.String("service", "", "Control the system service.")
-	wgFlag := flags.Bool("wg", false, "Set to true to require wg-quick@wg0.service")
+	wgFlag := flags.Bool("wg", false, "Check WireGuard access during setup or require wg-quick@wg0.service during installation")
 	hashPassword := flags.Bool("hashPassword", false, "Generate an Argon2id admin hash from one password on stdin.")
 	checkConfig := flags.Bool("checkConfig", false, "Validate configuration without starting listeners; print the listen address as JSON.")
 	checkPolicy := flags.Bool("checkPolicy", false, "Validate configuration and persisted filtering policy on a private temporary copy.")
+	checkSetup := flags.Bool("checkSetup", false, "Review configuration and access locally, without reading gateway files.")
+	checkGateway := flags.Bool("checkGateway", false, "Check local interface addresses, admin files and a private copy of stored policy.")
+	peer := flags.String("peer", "", "Check one source IP with -checkSetup or -checkGateway.")
+	localDNS := flags.Bool("localDNS", false, "Check compatibility with system DNS at 127.0.0.1:53 during setup.")
 	checkDNS := flags.String("checkDNS", "", "Check UDP and TCP DNS at this local address and exit.")
 	admin := flags.String("admin", "", "Local command: profiles, profile-preview FILE, profile-apply FILE REVISION SHA256, statistics, observations, purge-observations, list, export, add, refresh, enable, enable-profiles, disable, remove, rollback, check, rules, allow, deny, revoke. Put flags before the command.")
 	offline := flags.Bool("offline", false, "Run -admin with exclusive database ownership while stopped.")
@@ -76,13 +80,16 @@ func runMain(args []string) error {
 		return err
 	}
 	actions := 0
-	for _, selected := range []bool{*hashPassword, *admin != "", *checkConfig, *checkPolicy, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
+	for _, selected := range []bool{*hashPassword, *admin != "", *checkConfig, *checkPolicy, *checkSetup, *checkGateway, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
 		if selected {
 			actions++
 		}
 	}
 	if actions > 1 {
 		return errors.New("choose only one check, database operation or service control action")
+	}
+	if !*checkSetup && !*checkGateway && (*peer != "" || *localDNS) {
+		return errors.New("-peer and -localDNS require -checkSetup or -checkGateway")
 	}
 	if *recoverLists && !*offline {
 		return errors.New("-recoverLists requires -offline -admin")
@@ -103,6 +110,14 @@ func runMain(args []string) error {
 	}
 	if *checkDB || *backup != "" || *restore != "" {
 		return databaseCommand(*configFile, *backup, *restore)
+	}
+	if *checkSetup || *checkGateway {
+		if flags.NArg() != 0 {
+			return errors.New("unexpected setup arguments. Supply the YAML file with -configFile")
+		}
+		return reviewSetup(os.Stdout, *configFile, *listenAddr, lib.SetupChecks{
+			WireGuard: *wgFlag, LocalDNS: *localDNS, Peer: *peer, Gateway: *checkGateway,
+		})
 	}
 	if *checkConfig || *checkPolicy {
 		return checkConfigFile(*configFile, *listenAddr, *checkPolicy)
@@ -152,14 +167,8 @@ func runService(configFile, listenAddr, action string, wg bool) error {
 }
 
 func checkConfigFile(configFile, listenAddr string, checkPolicy bool) error {
-	validated, err := lib.ConfigFromFile(configFile)
+	validated, err := checkedConfig(configFile, listenAddr)
 	if err != nil {
-		return err
-	}
-	if listenAddr != "" {
-		validated.ListenAddr = listenAddr
-	}
-	if err := validated.Validate(); err != nil {
 		return err
 	}
 	result := map[string]string{"listen_addr": validated.ListenAddr}

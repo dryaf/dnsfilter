@@ -14,8 +14,15 @@
 <div>Inferred blocks<strong>{{.Inferred}}</strong></div></div>
 <div class="columns"><section>
 <h2>Recent blocks</h2><p>Up to {{.Size}} events from the last {{duration .TTL}}</p>
-{{if .Events}}<div class="scroll"><table><thead><tr><th>Domain</th><th>Reason</th><th>Time · UTC</th></tr></thead>
-<tbody>{{range .Events}}<tr><td class="mono">{{.Domain}}</td><td>{{.Reason}}{{if .EDE}} · EDE {{.EDE}}{{end}}<br><span class="tag {{if .Inferred}}warn{{end}}">{{if .Inferred}}Inferred{{else}}Confirmed{{end}}</span></td><td>{{clock .At}}</td></tr>{{end}}</tbody></table></div>
+{{if .Events}}<div class="scroll"><table class="events"><thead><tr><th>Domain</th><th>Reason</th><th>Time · UTC</th></tr></thead>
+<tbody>{{range .Events}}<tr><td class="mono">{{.Domain}}</td><td>{{.Reason}}<br>
+<span class="tag {{if .Inferred}}warn{{end}}">{{if .Inferred}}Possible block · Inferred{{else}}Confirmed{{end}}</span>
+<details class="why"><summary>{{if .Inferred}}What happened?{{else}}Why was this blocked?{{end}}</summary>
+{{if .Alias}}<p>This request pointed to another domain (a DNS alias). The block applies to that other domain.</p>{{end}}
+<p>{{.Explanation}}</p>
+{{if .EDE}}<p>{{.Reason}} · EDE {{.EDE}}</p>{{end}}
+<p>Need help? Share the domain and {{stamp .At.Unix}} with your administrator.</p>
+</details></td><td>{{clock .At}}</td></tr>{{end}}</tbody></table></div>
 {{else}}<div class="empty"><b>No recent blocks</b><p>Blocked domains from this address will appear here.</p></div>{{end}}</section>
 <aside><section><h2>Blocks by filter</h2><p>One primary filter per event</p>
 {{range $label,$n:=.Filters}}<div class="filter"><div><b>{{$label}}</b> {{$n}}</div><progress value="{{$n}}" max="{{sum $.Confirmed $.Inferred}}"></progress></div>{{else}}<p class="empty">No blocks counted yet.</p>{{end}}</section>

@@ -18,11 +18,14 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-VALID_CONFIG = """listen_addr: 127.0.0.1:15353
+VALID_CONFIG = """listen_addr: 0.0.0.0:53
 resolver_unfiltered:
   protocol: udp
   addr: 127.0.0.1:15354
 """
+
+
+WG_CONFIG = VALID_CONFIG + "allowed_clients: [10.99.0.0/24]\n"
 
 
 class DeploymentTests(unittest.TestCase):
@@ -33,7 +36,13 @@ class DeploymentTests(unittest.TestCase):
             raise RuntimeError("ansible-playbook must be on PATH")
         cls.build = tempfile.TemporaryDirectory(prefix="dnsfilter-deploy-build-")
         cls.binary = Path(cls.build.name) / "dns-filter"
-        subprocess.run(["go", "build", "-o", str(cls.binary), "./service"], cwd=ROOT, check=True)
+        # Simulate the interface only. All candidate checks run in the real Go implementation.
+        interface = Path(cls.build.name) / "interfaces.go"
+        interface.write_text('package main\nimport "net/netip"\nfunc gatewayAddresses(wg bool) ([]netip.Addr,error) {\n'
+                             'return []netip.Addr{netip.MustParseAddr("10.99.0.1")},nil\n}\n')
+        overlay = Path(cls.build.name) / "overlay.json"
+        overlay.write_text(json.dumps({"Replace": {str(ROOT / "service/interfaces.go"): str(interface)}}))
+        subprocess.run(["go", "build", "-overlay", str(overlay), "-o", str(cls.binary), "./service"], cwd=ROOT, check=True)
         cls.addClassCleanup(cls.build.cleanup)
 
     def setUp(self):
@@ -87,7 +96,7 @@ class DeploymentTests(unittest.TestCase):
         firewall = (ROOT / "tasks" / "web_firewall.py").read_text()
         self.ufw = self.work / "ufw"
         (tasks / "web_firewall.py").write_text(firewall.replace('"/usr/sbin/ufw"', repr(str(self.ufw))))
-        for name in ["deploy.yml", "rollback.yml"]:
+        for name in ["deploy.yml", "preflight.yml", "rollback.yml"]:
             text = (ROOT / "tasks" / name).read_text()
             text = re.sub(r"(?m)^(\s*)systemd:$", r"\1mock_systemd:", text)
             text = re.sub(r"(?m)^(\s*)service_facts:$", r"\1mock_service_facts:", text)
@@ -96,6 +105,8 @@ class DeploymentTests(unittest.TestCase):
             text = text.replace("group: root", "group: " + self.variables["service_group"])
             text = text.replace('argv: [setcap, "cap_net_bind_service=+ep", "{{ deployment_stage.path }}/install"]',
                                 "argv: [/usr/bin/true]")
+            # Probe only the isolated local socket simulating a web listener.
+            text = re.sub(r"(?m)^(\s*)host: .*item.rsplit.*$", r"\1host: 127.0.0.1", text)
             (tasks / name).write_text(text)
 
     def write_binary(self, path, broken):
@@ -107,7 +118,7 @@ import sqlite3
 import sys
 state_path = Path({str(self.state_path)!r})
 state = json.loads(state_path.read_text())
-if any(flag in sys.argv for flag in ['-checkConfig', '-checkDatabase', '-backupDatabase', '-restoreDatabase']):
+if any(flag in sys.argv for flag in ['-checkConfig', '-checkGateway', '-checkDatabase', '-backupDatabase', '-restoreDatabase']):
     os.execv({str(self.binary)!r}, [{str(self.binary)!r}] + sys.argv[1:])
 elif sys.argv[1] == '-test-start':
     state['healthy'] = not {broken!r} and '# runtime-fail' not in Path(state['config']).read_text()
@@ -132,20 +143,25 @@ state_path.write_text(json.dumps(state))
         state.update(values)
         self.state_path.write_text(json.dumps(state))
 
-    def deploy(self):
-        playbook = [{"hosts": "localhost", "gather_facts": False,
-                     "vars": self.variables,
-                     "tasks": [{"import_tasks": "tasks/deploy.yml", "tags": ["always"]}]}]
-        path = self.work / "playbook.json"
-        path.write_text(json.dumps(playbook))
+    def deploy(self, controller=False):
+        if controller:
+            path = self.work / "build_and_deploy.yml"
+            shutil.copyfile(ROOT / "build_and_deploy.yml", path)
+            args = ["--extra-vars", json.dumps(self.variables)]
+        else:
+            playbook = [{"hosts": "localhost", "gather_facts": False,
+                         "vars": self.variables,
+                         "tasks": [{"import_tasks": "tasks/deploy.yml", "tags": ["always"]}]}]
+            path = self.work / "playbook.json"
+            path.write_text(json.dumps(playbook))
+            args = ["--tags", ",".join(self.variables["deployment_components"])]
         env = dict(os.environ,
                    ANSIBLE_HOME=str(self.work / "ansible-home"),
                    ANSIBLE_LOCAL_TEMP=str(self.work / "controller-tmp"),
                    ANSIBLE_REMOTE_TEMP=str(self.work / "remote-tmp"),
                    ANSIBLE_ACTION_PLUGINS=str(ROOT / "tests" / "ansible_plugins"),
                    ANSIBLE_NOCOLOR="1")
-        result = subprocess.run([self.ansible, "-i", "localhost,", "-c", "local", str(path),
-                                 "--tags", ",".join(self.variables["deployment_components"])],
+        result = subprocess.run([self.ansible, "-i", "localhost,", "-c", "local", str(path), *args],
                                 env=env, text=True, capture_output=True, timeout=90)
         self.output = result.stdout + result.stderr
         self.assertIn("PLAY RECAP", self.output, self.output)
@@ -163,15 +179,120 @@ state_path.write_text(json.dumps(state))
         self.assertTrue(self.state["running"], self.output)
         self.assertTrue(self.state["healthy"], self.output)
 
+    def test_controller_preflight_preserves_local_build(self):
+        for name in ["go.mod", "go.sum", "lib", "internal"]:
+            (self.work / name).symlink_to(ROOT / name)
+        service = self.work / "service"
+        service.mkdir()
+        for source in (ROOT / "service").glob("*.go"):
+            (service / source.name).symlink_to(source)
+        existing = service / "dns_filter_linux"
+        existing.write_text("developer build")
+        self.variables.pop("local_binary_path")
+        self.variables["deployment_all_components"] = ["binary", "config", "dns"]
+        self.variables.update(deployment_preflight_only="true", wg_required="no")
+        self.assertEqual(self.deploy(controller=True), 0, self.output)
+        self.assertIn("Gateway checks passed", self.output)
+        self.assertIn("Remove the private controller build directory", self.output)
+        self.assertEqual(existing.read_text(), "developer build")
+        self.assertEqual(self.state["events"], [])
+        self.assert_restored()
+
+    def test_preflight_fresh_database_without_account(self):
+        self.variables.update(deployment_preflight_only=True, service_user="dnsfilter-absent-fixture",
+                              deployment_components=["binary", "config", "dns"])
+        self.candidate_config.write_text(VALID_CONFIG + f"database: {{enabled: true, path: {self.database}}}\n")
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertIn("Gateway checks passed", self.output)
+        self.assertFalse(self.database.parent.exists())
+        self.assertEqual(self.state["events"], [])
+        self.assert_restored()
+
+    def test_reject_existing_database_without_account(self):
+        self.enable_database()
+        self.variables.update(service_user="dnsfilter-absent-fixture",
+                              deployment_components=["binary", "config", "dns"])
+        self.assertNotEqual(self.deploy(), 0)
+        self.assertIn("Set up dnsfilter-absent-fixture", self.output)
+        self.assertEqual(self.state["events"], [])
+
+    def test_ufw_inactive_before_activation(self):
+        self.variables.update(wg_enabled=True, deployment_components=["binary", "config"])
+        self.mock_firewall()
+        self.ufw.write_text(self.ufw.read_text().replace("Status: active", "Status: inactive"))
+        self.candidate_config.write_text(WG_CONFIG + "dashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n")
+        self.assertNotEqual(self.deploy(), 0)
+        self.assertIn("Enable UFW with SSH access", self.output)
+        self.assertIn("Rejected before live changes.", self.output)
+        self.assertEqual(self.state["events"], [])
+        self.assert_restored()
+
+    def test_preflight_leaves_gateway_untouched(self):
+        self.enable_database()
+        self.variables.update(deployment_preflight_only=True, wg_enabled=True,
+                              deployment_components=["binary", "config", "dns"])
+        before = self.database.read_bytes()
+        self.mock_firewall()
+        with self.candidate_config.open("a") as out:
+            out.write("allowed_clients: [10.99.0.0/24]\ndashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n")
+        original = self.config.read_bytes()
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertIn("Gateway checks passed", self.output)
+        self.assertIn("SQLite migration and stored policy checked", self.output)
+        self.assertEqual(self.database.read_bytes(), before)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.binary_path.read_bytes(), self.previous_binary)
+        self.assertEqual(self.unit.read_bytes(), self.previous_unit)
+        self.assertTrue(self.resolver.is_symlink())
+        self.assertEqual(self.state["events"], [])
+        self.assertEqual(list(self.work.glob(".dnsfilter-deploy-*")), [])
+        self.assertEqual(self.ufw.with_suffix(".log").read_text().splitlines(), ["show added", "status"])
+
+    def test_reject_loopback_only_wireguard(self):
+        self.variables.update(wg_enabled=True)
+        self.assertNotEqual(self.deploy(), 0)
+        self.assertIn("allowed_clients", self.output)
+        self.assertIn("Rejected before live changes.", self.output)
+        self.assertEqual(self.state["events"], [])
+        self.assert_restored()
+
+    def test_reject_missing_web_address(self):
+        self.variables.update(wg_enabled=True, deployment_components=["binary", "config"])
+        self.candidate_config.write_text(WG_CONFIG + "dashboard: {enabled: true, listen_addr: '10.88.0.1:80'}\n")
+        self.assertNotEqual(self.deploy(), 0)
+        self.assertIn("web listener 10.88.0.1:80 is unavailable", self.output)
+        self.assertEqual(self.state["events"], [])
+        self.assert_restored()
+
+    def test_invalid_policy_rejected_before_upgrade(self):
+        self.enable_database()
+        self.variables.update(deployment_components=["binary", "config", "dns"])
+        before = self.database.read_bytes()
+        with self.candidate_config.open("a") as out:
+            out.write("filter_ads: true\nblocklists: {mode: local}\n")
+        self.assertNotEqual(self.deploy(), 0)
+        self.assertIn("Keep upstream mode", self.output)
+        self.assertIn("Rejected before live changes.", self.output)
+        self.assertEqual(self.state["events"], [])
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_missing_wireguard_unit_rejected_before_activation(self):
+        self.variables.update(wg_enabled=True)
+        self.candidate_config.write_text(WG_CONFIG)
+        self.assertNotEqual(self.deploy(), 0)
+        self.assertIn("run make deploy WG=yes", self.output)
+        self.assertEqual(self.state["events"], [])
+        self.assert_restored()
+
     def test_web_requires_wireguard(self):
-        self.candidate_config.write_text(VALID_CONFIG + "dashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n")
+        self.candidate_config.write_text(WG_CONFIG + "dashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n")
         self.assertNotEqual(self.deploy(), 0)
         self.assertIn("WG=yes", self.output)
         self.assertEqual(self.state["starts"], 0)
 
     def test_web_firewall_rollback(self):
         self.variables.update(wg_enabled=True, deployment_components=["binary", "config"])
-        self.candidate_config.write_text(VALID_CONFIG + "dashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n# runtime-fail\n")
+        self.candidate_config.write_text(WG_CONFIG + "dashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n# runtime-fail\n")
         self.mock_firewall()
         self.assertNotEqual(self.deploy(), 0)
         self.assert_restored()
@@ -185,14 +306,14 @@ state_path.write_text(json.dumps(state))
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = listener.getsockname()[1]
-            self.candidate_config.write_text(VALID_CONFIG + f"dashboard: {{enabled: true, listen_addr: '127.0.0.1:{port}'}}\n")
+            self.candidate_config.write_text(WG_CONFIG + f"dashboard: {{enabled: true, listen_addr: '10.99.0.1:{port}'}}\n")
             self.assertEqual(self.deploy(), 0, self.output)
             rules = self.ufw.with_suffix(".rules").read_text().splitlines()
-            self.assertIn(f"allow in on wg0 to 127.0.0.1 port {port}", rules[0])
-            self.assertIn(f"deny to 127.0.0.1 port {port}", rules[1])
+            self.assertIn(f"allow in on wg0 to 10.99.0.1 port {port}", rules[0])
+            self.assertIn(f"deny to 10.99.0.1 port {port}", rules[1])
             self.assertIn("After=wg-quick@wg0.service", self.unit.read_text())
         self.variables["deployment_components"] = ["config"]
-        self.candidate_config.write_text(VALID_CONFIG)
+        self.candidate_config.write_text(WG_CONFIG)
         self.assertEqual(self.deploy(), 0, self.output)
         self.assertEqual(self.ufw.with_suffix(".rules").read_text(), "ufw allow 22/tcp")
 

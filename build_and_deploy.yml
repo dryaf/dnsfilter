@@ -11,7 +11,7 @@
     target_state_dir: /var/lib/dnsfilter
     target_service_file: "/etc/systemd/system/{{ service_name }}.service"
     target_resolv_conf: /etc/resolv.conf
-    local_binary_path: "{{ playbook_dir }}/service/{{ binary_name }}_linux"
+    local_binary_path: "{{ controller_build.path }}/{{ binary_name }}_linux"
     local_config_path: "{{ lookup('env', 'DNSFILTER_CONFIG') | default(playbook_dir + '/config.yml', true) }}"
     wg_required: "auto"
     use_local_dns: "yes"
@@ -29,25 +29,36 @@
         wg_enabled: "{{ ('wg0' in ansible_facts['interfaces']) if wg_required == 'auto' else (wg_required | bool) }}"
       tags: [always]
 
-    - name: Build the Linux binary before changing the remote host
-      delegate_to: localhost
-      command:
-        argv: [go, build, -o, "{{ local_binary_path }}", ./service]
-        chdir: "{{ playbook_dir }}"
-      environment:
-        GOOS: linux
-        CGO_ENABLED: "0"
-        GOARCH: amd64
-      tags: [binary]
-
-    - name: Validate and deploy with rollback
-      import_tasks: tasks/deploy.yml
-      when: deployment_components | length > 0
+    - name: Build and verify each candidate in private staging
       tags: [always]
+      block:
+        - name: Allocate a private controller build directory
+          delegate_to: localhost
+          tempfile:
+            state: directory
+            prefix: dnsfilter-build-
+          register: controller_build
+          when: "'binary' in deployment_components"
 
-    - name: Remove local build artifact
-      delegate_to: localhost
-      file:
-        path: "{{ local_binary_path }}"
-        state: absent
-      tags: [binary]
+        - name: Build the Linux binary for the gateway before changing the host
+          delegate_to: localhost
+          command:
+            argv: [go, build, -o, "{{ local_binary_path }}", ./service]
+            chdir: "{{ playbook_dir }}"
+          environment:
+            GOOS: linux
+            CGO_ENABLED: "0"
+            GOARCH: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[hostvars[inventory_hostname].ansible_facts.architecture] }}"
+          when: "'binary' in deployment_components"
+
+        - name: Validate and deploy with rollback
+          import_tasks: tasks/deploy.yml
+          when: deployment_components | length > 0
+
+      always:
+        - name: Remove the private controller build directory
+          delegate_to: localhost
+          file:
+            path: "{{ controller_build.path }}"
+            state: absent
+          when: controller_build.path is defined

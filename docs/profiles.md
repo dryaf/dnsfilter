@@ -1,6 +1,6 @@
 # Filtering profiles by network
 
-v0.6.0 can apply different filtering policies to WireGuard peers using their tunnel addresses. All peers start on the default policy. Routing by profile is opt-in. The [personal dashboard](dashboard.md) is optional.
+The gateway selects filtering policies by WireGuard tunnel address. v0.8.0 adds a guided editor and draft comparison to the existing HTTPS admin page. It keeps schema 6 and the same CLI document format. All peers start on the default policy. Routing by profile is opt-in. The [personal dashboard](dashboard.md) is optional.
 
 ## Enable routing
 
@@ -16,7 +16,23 @@ profiles:
 ```
 
 3. Run `sudo -u dnsfilter /usr/local/bin/dns_filter -configFile /etc/dnsfilter.yml -checkPolicy` before restarting. This [preflight](../README.md#database-checks-and-recovery) checks stored profiles against configured resolvers and lists on a temporary database copy. Use `-checkConfig` for YAML alone.
-4. Save the **separate policy document** below through the HTTPS admin page or CLI. You can also stage a policy with `profiles.enabled: false` and activate it later. The switch is the only profiles setting in the service YAML.
+4. Use the [guided editor](#guided-editor) or submit a separate policy document through Advanced YAML or the CLI. You can also stage a policy with `profiles.enabled: false` and activate it later. The switch is the only profiles setting in the service YAML.
+
+## Guided editor
+
+Sign in to [HTTPS administration](dashboard.md#enable-optional-administration) and open **Profiles**. The page shows the gateway defaults and whether routing is active. The following example uses `10.99.0.0/24` as the permitted VPN range. Substitute your own addresses.
+
+1. Choose **Create a profile**. Enter `family`, choose **Family** for primary protection and leave ad filtering on **Inherit**. Select **Save to draft**. If a resolver or list is unavailable, the editor explains which dependency you need.
+2. On the family profile, choose **Assign → Network** and enter `10.99.0.0/24`. Save to draft. Use **Manage profile → Duplicate** to create `work` with malware protection and upstream ad filtering. Duplicating copies the rules and settings. The original assignments stay in place.
+3. Assign `10.99.0.64/26` to `work`. To exempt one device, choose **Add assignment → One device**, enter `10.99.0.70` and select **Gateway default**. The editor adds the single-address prefix for you. If a network contains host bits, choose explicitly between one address and the entire network.
+4. To block a domain for one group, choose **Add rule** on its profile. Select **Block** or **Allow**, then choose the scope. New rules cover just the entered name for 15 minutes by default. **Add and preview** fixes the expiry in UTC. **Keep editing** preserves that time. Choose **Permanent** explicitly for a lasting change. Global rules still take precedence.
+5. Choose **Preview changes**. Under **Test this draft**, enter the device address and optionally a domain, then choose **Compare policies**. Look for the winning prefix and effective settings in **Saved** and **Proposed**. Test `10.99.0.69` and `10.99.0.70` to check the exception. Only **Apply changes** writes the complete draft to SQLite. **Discard draft** leaves the saved version intact.
+
+**Check a device** opens the same comparison without requiring an edit. A refused IP stops the test. The simulation makes no upstream requests, reads no peer histories and changes no cache entries or counters. It cannot predict an upstream response or an unknown DNS alias. With routing off, both sides use gateway defaults.
+
+**Changing a network** — Review warnings for networks outside the DNS access list or fully covered by smaller assignments. Removing `10.99.0.70/32` exposes the work policy. Disabling work leaves its assignments in place and falls back to the gateway default. Deleting a profile requires removing or reassigning its networks in the draft first. Use **View rules** to remove a rule before replacing it.
+
+Drafts travel in authenticated forms and have no persistent autosave. Apply or copy your draft before leaving the page or signing out. The session expires after 15 minutes. A rule that expires before commit must be removed or renewed and previewed again, including when restoring an older export.
 
 ## Example policy document
 
@@ -79,7 +95,7 @@ The exact YAML whitelist wins first and bypasses all filtering. Global custom ru
 
 ## Review and apply
 
-**HTTPS admin** — Open **Profiles**, edit the complete YAML document and choose **Preview changes**. Review the normalized prefixes and counts, then choose **Apply changes**. **Diagnostics** accepts a hypothetical source IP and domain and displays the effective profile, winning prefix, resolver, mode, matching sources and winning local rule. It sends no DNS queries and reads no peer histories. **Rules** continues to edit global rules.
+**Advanced YAML** — Choose **Profiles → Advanced YAML** to edit or paste a complete policy. Choose **Use guided editor** to validate and normalize the document, or **Preview changes** to review it directly. Normalization removes comments and formatting. Correct invalid YAML in place before switching. Review the changes, normalized prefixes and counts, then choose **Apply changes**. **Diagnostics** accepts a hypothetical source IP and domain and displays the effective profile, winning prefix, resolver, mode, matching sources and winning local rule. It sends no DNS queries and reads no peer histories. **Rules** continues to edit global rules.
 
 If another edit changes the policy during review, the page keeps your submitted draft. Expand **Compare with saved configuration**, copy any changes you want to retain into your draft, then choose **Review again**. **Discard draft** opens the saved version. There is no automatic merge or draft storage across sessions. A scheduled check that finds no list changes does not invalidate your preview.
 

@@ -56,8 +56,8 @@ cache_size: 10000          # New: Max number of cached DNS responses
 #     tls_cert_file: /etc/dnsfilter/admin.crt
 #     tls_key_file: /etc/dnsfilter/admin.key
 
-# Loopback only. In your private copy, replace [] with your actual tunnel
-# network, for example [10.99.0.0/24]. A single peer uses /32 or /128.
+# [] permits loopback only. To serve a VPN, list the actual peer networks.
+# Example: [10.99.0.0/24]. A single peer uses /32 or /128.
 allowed_clients: []
 
 filter_malware: true

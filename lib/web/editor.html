@@ -1,0 +1,249 @@
+{{define "profiles"}}
+<form class="editor" method="post" action="/admin/profiles" autocomplete="off">
+{{template "fields" .}}
+<div class="heading">
+  <div>
+    <div class="eyebrow">Revision {{.Revision}} · {{if .ProfilesEnabled}}Routing enabled{{else}}Routing off{{end}}</div>
+    <h1>{{if .Review}}Review profile changes{{else if eq .Screen "yaml"}}Advanced YAML{{else if eq .Screen "profile"}}{{if .Duplicate}}Duplicate profile{{else if .Target}}Edit profile{{else}}Create a profile{{end}}{{else if eq .Screen "rule"}}Add a rule to {{.Target}}{{else if eq .Screen "assignment"}}{{if .Target}}Edit assignment{{else}}Assign a device or network{{end}}{{else}}Network profiles{{end}}</h1>
+    <p>Gateway default · {{.DefaultPrimary}} primary · ad filtering {{.DefaultAds}}</p>
+  </div>
+  {{if and (not .Review) (not .Screen)}}
+  <div class="actions">
+    <button class="secondary" name="action" value="yaml">Advanced YAML</button>
+    <button name="action" value="preview" formaction="/admin/profiles#trial" class="secondary">Check a device</button>
+    {{if .Dirty}}<button name="action" value="preview">Preview changes</button>{{end}}
+  </div>
+  {{end}}
+</div>
+{{if not .ProfilesEnabled}}<div class="notice warning"><b>Saved, routing off</b><p>All clients use the gateway default. To activate assignments, set <code>profiles.enabled</code> to <code>true</code> in the gateway configuration, run preflight and deploy.</p></div>{{end}}
+{{if .Problem}}<div class="notice problem" role="alert"><b>Nothing was applied.</b> {{.Problem}} {{if .Field}}<a href="#{{.Field}}">Review this field</a>{{end}}</div>{{end}}
+{{if .Review}}
+  {{template "review" .}}
+{{else if eq .Screen "yaml"}}
+  {{template "advanced" .}}
+{{else}}
+  <input type="hidden" name="editor" value="guided">
+  <textarea name="document" hidden aria-hidden="true">{{.Document}}</textarea>
+  {{if eq .Screen "profile"}}{{template "profile-form" .}}
+  {{else if eq .Screen "assignment"}}{{template "assignment-form" .}}
+  {{else if eq .Screen "rule"}}{{template "rule-form" .}}
+  {{else}}{{template "profile-home" .}}{{end}}
+{{end}}
+</form>
+{{end}}
+
+{{define "profile-home"}}
+{{if or .Dirty .Notice}}<div class="notice draft spread"><div><b>Unsaved draft</b><p>{{if .Notice}}{{.Notice}} {{end}}Review and apply before leaving this page.</p></div><a href="/admin/profiles">Discard draft</a></div>{{end}}
+{{template "normalized" .}}
+<div class="columns profile-layout">
+<section>
+  <div class="spread"><h2>Profiles <span class="count">{{len .Cards}}</span></h2>
+  {{if .Cards}}<button name="action" value="new">+ Create a profile</button>{{end}}</div>
+  {{range .Cards}}{{$id := .ID}}
+  <article class="profile-item">
+    <div class="spread"><h3>{{.ID}}</h3><span class="tag {{if ne .Status "Active"}}neutral{{end}}">{{.Status}}</span></div>
+    <p>Primary <b>{{.EffectivePrimary}}</b>{{if eq .Primary "inherit"}} (inherited){{end}} · Ads <b>{{.EffectiveAds}}</b>{{if eq .Ads "inherit"}} (inherited){{end}}</p>
+    {{if .Lists}}<p>Lists · {{join .Lists ", "}}</p>{{end}}
+    <p>{{.Count}} {{if eq .Count 1}}assignment{{else}}assignments{{end}} · {{len .Rules}} {{if eq (len .Rules) 1}}rule{{else}}rules{{end}}</p>
+    {{if .Disabled}}<p>Matching addresses use the gateway default, even inside another assignment.</p>{{end}}
+    <div class="actions">
+      <button class="secondary" name="action" value="edit:{{.ID}}">Edit</button>
+      <button class="secondary" name="action" value="assign:{{.ID}}">Assign</button>
+      <button class="secondary" name="action" value="rule:{{.ID}}">Add rule</button>
+    </div>
+    {{if .Rules}}<details><summary>View rules ({{len .Rules}})</summary>
+    {{range $i,$r := .Rules}}<div class="entry spread"><div><b>{{if eq .Action "allow"}}Allow{{else}}Block{{end}}</b> <span class="mono">{{.Domain}}</span>
+      <p>{{if eq .Scope "suffix"}}Includes subdomains{{else}}This domain only{{end}} · {{if .Expires}}Until {{stamp .Expires}}{{else}}Permanent{{end}}</p></div>
+      <button class="secondary danger" name="action" value="remove-rule:{{$id}}:{{$i}}">Remove rule</button></div>{{end}}</details>{{end}}
+    <details><summary>Manage profile</summary><div class="actions">
+      <button class="secondary" name="action" value="copy:{{.ID}}">Duplicate</button>
+      <button class="secondary" name="action" value="toggle:{{.ID}}">{{if .Disabled}}Enable{{else}}Disable{{end}}</button>
+      <button class="secondary danger" name="action" value="delete:{{.ID}}" {{if .Count}}disabled{{end}}>Delete</button>
+    </div>{{if .Count}}<p>Reassign or remove its networks before deleting this profile.</p>{{end}}</details>
+  </article>
+  {{else}}<div class="empty"><b>Everyone uses the gateway default</b><p>Create a profile for a device or group that needs different filters.</p>
+    <button name="action" value="new">+ Create a profile</button></div>{{end}}
+</section>
+<section id="assignments">
+  <div class="spread"><h2>Assignments <span class="count">{{len .Networks}}</span></h2></div>
+  <p>The most specific network wins. Assignments never grant DNS access.</p>
+  <button class="secondary add-net" name="action" value="assign">+ Add assignment</button>
+  {{range .Networks}}
+    <div class="entry {{if .Parent}}nested{{end}}">
+      <b class="mono">{{.CIDR}}</b>
+      <p>→ <b>{{.Profile}}</b>{{if .Disabled}} · Disabled, uses default{{end}}</p>
+      {{if .Parent}}<p>Exception within {{.Parent}}</p>{{end}}
+      {{if .Shadowed}}<p class="caution">Fully covered by narrower assignments.</p>{{else}}<p>If removed · {{.Fallback}}{{if .Parent}} outside any narrower exceptions{{end}}</p>{{end}}
+      {{if .Warning}}<p class="caution">{{.Warning}}</p>{{end}}
+      <div class="actions"><button name="action" value="change:{{.CIDR}}" class="secondary">Edit assignment</button>
+      <button name="action" value="remove-assignment:{{.CIDR}}" class="secondary danger">Remove</button></div>
+    </div>
+  {{else}}<p>No assignments yet. Choose one IP or a whole network.</p>{{end}}
+</section>
+</div>
+{{if .Dirty}}<div class="actions"><button name="action" value="preview">Preview changes</button><a href="/admin/profiles">Discard draft</a></div>{{end}}
+{{end}}
+
+{{define "profile-form"}}
+<section class="edit-panel">
+  <input type="hidden" name="target" value="{{.Target}}">
+  {{if .Duplicate}}<input type="hidden" name="copy" value="yes"><p>Copying settings and rules from <b>{{.Target}}</b>. Assignments stay with the original profile.</p>{{end}}
+  <label>Profile ID<input id="id" name="id" value="{{.Editing.ID}}" maxlength="64" required pattern="[a-z0-9_\-]+" placeholder="family" {{if and .Target (not .Duplicate)}}readonly{{end}}></label>
+  {{if and .Problem (eq .Field "id")}}<p class="caution">{{.Problem}}</p>{{end}}
+  <p>Use lowercase letters, digits, hyphens or underscores. The ID stays fixed after creation.</p>
+  <label>Primary protection<select name="primary">
+    <option value="inherit">Inherit ({{.DefaultPrimary}})</option>
+    <option value="family" {{if eq .Editing.Primary "family"}}selected{{end}} {{if not .Roles.family}}disabled{{end}}>Family{{if not .Roles.family}} (resolver unavailable){{end}}</option>
+    <option value="malware" {{if eq .Editing.Primary "malware"}}selected{{end}} {{if not .Roles.malware}}disabled{{end}}>Malware only{{if not .Roles.malware}} (resolver unavailable){{end}}</option>
+    <option value="unfiltered" {{if eq .Editing.Primary "unfiltered"}}selected{{end}} {{if not .Roles.unfiltered}}disabled{{end}}>Unfiltered{{if not .Roles.unfiltered}} (resolver unavailable){{end}}</option>
+  </select></label>
+  <p>Family includes adult content and malware filtering. Unfiltered removes primary protection.</p>
+  <label>Ad filtering<select name="ads">
+    <option value="inherit">Inherit ({{.DefaultAds}})</option>
+    <option value="off" {{if eq .Editing.Ads "off"}}selected{{end}}>Off · skip ad protection</option>
+    <option value="upstream" {{if eq .Editing.Ads "upstream"}}selected{{end}} {{if not .Roles.ads}}disabled{{end}}>Upstream only{{if not .Roles.ads}} (resolver unavailable){{end}}</option>
+    <option value="local" {{if eq .Editing.Ads "local"}}selected{{end}} {{if not .ActiveLists}}disabled{{end}}>Local lists only{{if not .ActiveLists}} (no active lists){{end}}</option>
+    <option value="hybrid" {{if eq .Editing.Ads "hybrid"}}selected{{end}} {{if or (not .Roles.ads) (not .ActiveLists)}}disabled{{end}}>Hybrid · lists and upstream{{if not .Roles.ads}} (resolver unavailable){{else if not .ActiveLists}} (no active lists){{end}}</option>
+  </select></label>
+  <fieldset id="lists"><legend>Local and hybrid lists</legend>
+  {{if eq .Field "lists"}}<p class="caution">{{.Problem}}</p>{{end}}
+  {{range .ActiveLists}}<label class="check"><input type="checkbox" name="lists" value="{{.}}" {{if $.SelectedList .}}checked{{end}}> {{.}}</label>
+  {{else}}<p>Enable a source under <a href="/admin/lists" target="_blank" rel="noopener">Lists</a> to use local or hybrid mode.</p>{{end}}
+  <p>Other modes clear individual list selections. Inherit uses the gateway's list settings.</p></fieldset>
+  <label class="check"><input type="checkbox" name="disabled" value="yes" {{if .Editing.Disabled}}checked{{end}}> Disable this profile and use gateway defaults</label>
+  <div class="actions"><button name="action" value="save-profile">Save to draft</button>{{template "back" .}}</div>
+</section>
+{{end}}
+
+{{define "back"}}<button class="secondary" name="action" value="guided" formnovalidate>Back to draft</button>{{end}}
+
+{{define "assignment-form"}}
+<section class="edit-panel">
+  <input type="hidden" name="target" value="{{.Target}}">
+  <fieldset class="choices"><legend>Apply to</legend>
+    <label class="check"><input type="radio" name="kind" value="device" {{if eq .Binding.Kind "device"}}checked{{end}}> One device</label>
+    <label class="check"><input type="radio" name="kind" value="network" {{if eq .Binding.Kind "network"}}checked{{end}}> Network</label>
+  </fieldset>
+  <label>IP address or network<input id="address" name="address" required value="{{.Binding.Address}}" placeholder="10.99.0.70 or 10.99.0.0/24" spellcheck="false"></label>
+  {{if eq .Field "address"}}<p class="caution">{{.Problem}}</p>{{end}}
+  <p>Enter a plain IPv4 or IPv6 address for one device. Use a prefix for a network.</p>
+  <label>Profile<select id="profile" name="profile" required>
+    <option value="">Choose a profile</option>
+    <option value="default" {{if eq .Binding.Profile "default"}}selected{{end}}>Gateway default</option>
+    {{range .Cards}}<option value="{{.ID}}" {{if eq $.Binding.Profile .ID}}selected{{end}}>{{.ID}}{{if .Disabled}} (disabled · uses default){{end}}</option>{{end}}
+  </select></label>
+  {{if eq .Field "profile"}}<p class="caution">{{.Problem}}</p>{{end}}
+  <p>Use Gateway default to make an exception inside a wider assignment.</p>
+  <div class="actions">{{if .Binding.Host}}
+    <button name="action" value="choose:{{.Binding.Host}}">Only {{.Binding.Host}}</button>
+    <button class="secondary" name="action" value="choose:{{.Binding.Range}}">Entire {{.Binding.Range}}</button>
+    {{else}}<button name="action" value="save-assignment">Save to draft</button>{{end}}{{template "back" .}}</div>
+</section>
+{{end}}
+
+{{define "rule-form"}}
+<section class="edit-panel">
+  <input type="hidden" name="target" value="{{.Target}}">
+  <p>Applies only to this profile. Global rules and the YAML whitelist take priority. Allow skips ad filtering and keeps primary protection.</p>
+  <label>Domain<input id="domain" name="domain" value="{{.NewRule.RuleDomain}}" required spellcheck="false" placeholder="example.org"></label>
+  {{if eq .Field "domain"}}<p class="caution">{{.Problem}}</p>{{end}}
+  <label>Action<select id="decision" name="decision" required><option value="">Choose action</option><option value="allow" {{if eq .NewRule.Decision "allow"}}selected{{end}}>Allow</option><option value="deny" {{if eq .NewRule.Decision "deny"}}selected{{end}}>Block</option></select></label>
+  {{if eq .Field "decision"}}<p class="caution">{{.Problem}}</p>{{end}}
+  <label>Scope<select id="scope" name="scope"><option value="exact">This domain only</option><option value="suffix" {{if eq .NewRule.Scope "suffix"}}selected{{end}}>Include subdomains</option></select></label>
+  {{if eq .Field "scope"}}<p class="caution">{{.Problem}}</p>{{end}}
+  <label>Duration<input id="ttl" name="ttl" value="{{.NewRule.TTL}}" placeholder="15m or 1h"></label>
+  {{if eq .Field "ttl"}}<p class="caution">{{.Problem}}</p>{{end}}
+  <label class="check"><input type="checkbox" name="permanent" value="yes" {{if .NewRule.Permanent}}checked{{end}}> Permanent (ignore duration)</label>
+  <p>The timer starts at preview. Review the UTC expiry before applying.</p>
+  <div class="actions"><button name="action" value="save-rule">Add and preview</button>{{template "back" .}}</div>
+</section>
+{{end}}
+
+{{define "advanced"}}
+<section>
+  <h2>Complete policy document</h2>
+  <p>This replaces all stored profiles and assignments together. Switching to the guided editor normalizes YAML and removes comments. Use [] for an empty collection.</p>
+  {{if .PreviousRevision}}<p>Your draft started at revision {{.PreviousRevision}}. Current revision {{.Revision}}.</p>
+  {{if .CurrentDocument}}<details><summary>Compare with saved configuration</summary><pre>{{.CurrentDocument}}</pre></details>{{end}}
+  <h2>Your draft</h2>{{end}}
+  <input type="hidden" name="editor" value="yaml">
+  <textarea name="document" id="document" aria-label="Profile YAML" rows="17" spellcheck="false" required>{{.Document}}</textarea>
+  <div class="actions">
+    <button name="action" value="preview">{{if .PreviousRevision}}Review again{{else}}Preview changes{{end}}</button>
+    <button name="action" value="guided" class="secondary">Use guided editor</button>
+    <a href="/admin/profiles">Discard draft</a>
+  </div>
+  <details><summary>YAML reference</summary>
+    <p>Primary · inherit, family, malware or unfiltered. Ads · inherit, off, upstream, local or hybrid. Local and hybrid require active lists. Rules use exact or suffix, allow or deny and optional expires_unix.</p>
+    <p>Available lists · {{if .ActiveLists}}{{join .ActiveLists ", "}}{{else}}None{{end}}</p>
+    <pre>profiles:
+  - id: family
+    primary: family
+    ads: inherit
+assignments:
+  - cidr: 192.0.2.10/32
+    profile: family</pre>
+  </details>
+</section>
+{{end}}
+
+{{define "normalized"}}{{range .Masked}}<p class="notice warning">Normalized network · {{.}}. Check the full range before applying.</p>{{end}}{{end}}
+
+{{define "review"}}
+<input type="hidden" name="editor" value="{{if .Advanced}}yaml{{else}}guided{{end}}">
+<input type="hidden" name="checksum" value="{{.Review.Checksum}}">
+{{template "normalized" .}}
+<div class="stats impact">
+  <div>New assignments<strong class="teal">{{.Review.Added}}</strong></div>
+  <div>Changed assignments<strong>{{.Review.Changed}}</strong></div>
+  <div>Removed assignments<strong>{{.Review.Removed}}</strong></div>
+</div>
+<section>
+  <h2>What will change</h2>
+  <p>Counts describe assignments and include changes to their policies.</p>
+  {{if .Changes}}
+    <div class="diff titles"><b>Setting</b><b>Saved</b><b>Proposed</b></div>
+    {{range .Changes}}<div class="diff"><b>{{.Label}}</b><span>{{.Before}}</span><span class="teal">{{.After}}</span></div>{{end}}
+  {{else}}<p>No policy changes in this draft.</p>{{end}}
+  {{range .Cards}}
+    {{if .Disabled}}<p class="caution">{{.ID}} is disabled. Its assignments stop at the gateway default.</p>
+    {{else if or (eq .EffectivePrimary "unfiltered") (eq .EffectiveAds "off") (and (eq $.DefaultPrimary "family") (eq .EffectivePrimary "malware"))}}
+    <p class="caution">Check protection for {{.ID}} · primary {{.EffectivePrimary}}, ads {{.EffectiveAds}}.</p>{{end}}
+  {{end}}
+  {{range .Networks}}{{if .Warning}}<p class="caution">{{.CIDR}} · {{.Warning}}</p>{{end}}{{if .Shadowed}}<p class="caution">{{.CIDR}} is fully covered by narrower assignments.</p>{{end}}{{end}}
+  <details><summary>Proposed configuration · YAML</summary><textarea name="document" aria-label="Profile YAML" rows="12" readonly spellcheck="false">{{.Document}}</textarea></details>
+</section>
+<section id="trial">
+  <h2>Test this draft</h2>
+  <p>Compare a source address under both policies. This sends no DNS queries and reads no activity.</p>
+  <div class="row">
+    <label>Source IP<input id="address" name="address" value="{{.ExampleIP}}" required placeholder="10.99.0.70" spellcheck="false"></label>
+    <label>Domain (optional)<input id="domain" name="domain" value="{{.Domain}}" placeholder="example.org" spellcheck="false"></label>
+    <button name="action" value="test" formaction="/admin/profiles#trial" class="secondary">Compare policies</button>
+  </div>
+  {{if and .Field .Problem}}<p class="caution">{{.Problem}}</p>{{end}}
+  {{if .Refused}}<p class="problem">DNS access refused by the global client policy. Assignments cannot grant access.</p>{{end}}
+  {{if .Results}}<div class="columns trials" role="status">
+    {{range $i, $r := .Results}}
+    <div><h3>{{if $i}}Proposed{{else}}Saved{{end}} · {{.ID}}</h3>
+      <p>{{if .Prefix.IsValid}}Winning prefix <b>{{.Prefix}}</b>{{else if $.ProfilesEnabled}}No matching assignment{{else}}Routing off · gateway default{{end}}</p>
+      <p>Primary {{.Primary}} · Ads {{.Ads}}{{if .Lists}} · Lists {{join .Lists ", "}}{{end}}</p>
+      {{if $.Domain}}
+        {{if .Whitelist}}<p>YAML whitelist · only the unfiltered resolver would be used.</p>
+        {{else}}
+          {{if .Match.Custom}}<p><b>{{if eq .Match.Action "allow"}}Allow{{else}}Block{{end}}</b> · {{if .Match.ProfileRule}}Profile{{else}}Global{{end}} {{.Match.Winner.Scope}} rule for {{.Match.Winner.Domain}}{{if .Match.Expires}} · Until {{stamp .Match.Expires}}{{end}}</p>
+          {{else if .Match.Sources}}<p><b>Block</b> · List {{index .Match.Sources 0}}</p>
+          {{else}}<p>No local match.</p>{{end}}
+          {{if .Match.Sources}}<p>Matching lists · {{join .Match.Sources ", "}}</p>{{end}}
+          <p>{{if eq .Match.Action "deny"}}Blocked locally. No upstream lookup.{{else}}{{if eq .Match.Action "allow"}}Ad filtering skipped. {{end}}A cache miss would check {{.Primary}}{{if .CheckAds}} and the ads resolver{{end}}. Upstream replies and aliases are unknown.{{end}}</p>
+        {{end}}
+      {{end}}
+    </div>{{end}}
+  </div>{{end}}
+</section>
+<div class="actions commit">
+  <button name="action" value="revise" formnovalidate class="secondary">Keep editing</button>
+  {{if and .Changes (not .Problem)}}<button name="action" value="apply" formnovalidate>Apply changes</button>{{end}}
+  <a href="/admin/profiles">Discard draft</a>
+</div>
+{{end}}

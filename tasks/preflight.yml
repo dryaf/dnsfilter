@@ -1,0 +1,85 @@
+---
+# Stage in a root-owned directory. Only the service group needs temporary
+# read/traverse permission to verify existing state and credentials.
+- name: Look up the service account before checking persistent state
+  getent:
+    database: passwd
+    key: "{{ service_user }}"
+    fail_key: false
+  when: deployment_database_path | length > 0
+
+- name: Select the identity for the gateway check
+  set_fact:
+    check_as_service: "{{ deployment_database_path | length > 0 and (ansible_facts.getent_passwd | default({})).get(service_user) is not none }}"
+
+- name: Check whether this is a fresh database installation
+  stat:
+    path: "{{ deployment_database_path }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+  register: initial_database
+  when: deployment_database_path | length > 0 and not check_as_service
+
+- name: Require the service account for existing databases and admin credentials
+  assert:
+    that:
+      - not initial_database.stat.exists
+      - (deployment_validation.stdout | from_json).admin_addr is not defined
+    fail_msg: >-
+      Set up {{ service_user }} and its group before checking an existing database or admin credentials.
+      For a new host, deploy once with administration disabled, then provision credentials.
+  when: deployment_database_path | length > 0 and not check_as_service
+
+- name: Allow the service group to check staged files
+  file:
+    path: "{{ deployment_stage.path }}{{ item.suffix }}"
+    group: "{{ service_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {suffix: "/config.yml", mode: "0640"}
+    - {suffix: "", mode: "0710"}
+  when: check_as_service
+
+- name: Check gateway networking, credentials and policy (upgrade the binary first if -checkGateway is unknown)
+  become_user: "{{ service_user if check_as_service else 'root' }}"
+  command:
+    argv: >-
+      {{ [deployment_validator, '-checkGateway', '-configFile', deployment_stage.path + '/config.yml']
+         + (['-wg'] if wg_enabled | bool else [])
+         + (['-localDNS'] if 'dns' in deployment_components and use_local_dns | bool else []) }}
+  changed_when: false
+  register: gateway_check
+
+- name: Restrict staging before saving any recovery files
+  file:
+    path: "{{ deployment_stage.path }}"
+    mode: "0700"
+  when: check_as_service
+
+- name: Show reviewed gateway settings
+  debug:
+    msg: "{{ gateway_check.stdout_lines }}"
+
+- name: Confirm WireGuard startup ordering on config-only updates (run make deploy WG=yes if missing)
+  command:
+    argv: [grep, -Fx, "Requires=wg-quick@wg0.service", "{{ target_service_file }}"]
+  when: wg_enabled | bool and 'binary' not in deployment_components
+  changed_when: false
+
+- name: Stage the UFW reconciler
+  copy:
+    src: "{{ playbook_dir }}/tasks/web_firewall.py"
+    dest: "{{ deployment_stage.path }}/web_firewall.py"
+    mode: "0600"
+
+- name: Check dashboard UFW requirements without modifying rules
+  command:
+    argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'check'] + deployment_web }}"
+  when: deployment_web | length > 0
+  changed_when: false
+
+- name: Confirm successful preflight
+  debug:
+    msg: Gateway checks passed. No activation requested. Service, DNS and firewall settings remain unchanged.
+  when: deployment_preflight_only | default(false) | bool

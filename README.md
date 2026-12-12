@@ -19,7 +19,8 @@ It runs as a system service or a rootless Podman container on Linux servers, pro
     *   DNS TTLs account for both local cache time and HTTP `Age` on DoH responses.
     *   Combined filter decisions expire with the shortest resolver lifetime, including time spent waiting for another resolver. The same limit is sent to clients.
     *   NXDOMAIN and NODATA responses with a SOA use the smaller of its TTL and MINIMUM for negative caching; responses without a usable lifetime are not cached.
-*   **[Network profiles](docs/profiles.md)** with longest-prefix IPv4 and IPv6 matching, resolver and ad settings, list selections and custom rules.
+*   **[WireGuard setup and upgrades](docs/wireguard-setup.md)** with a private configuration generator, per-peer access checks and a gateway preflight before activation.
+*   **[Network profiles](docs/profiles.md)** with guided editing, single-device exceptions, IPv4 and IPv6 assignments, and side-by-side testing before you apply changes.
 *   **[Private WireGuard dashboard](docs/dashboard.md)** with per-address activity and optional authenticated HTTPS administration. Both web listeners default to off.
 *   **Observability:** Built-in HTTP server for **JSON metrics** (`/metrics`) and Health Checks (`/health`).
 *   **Resilience:**
@@ -38,7 +39,7 @@ It runs as a system service or a rootless Podman container on Linux servers, pro
 ### Ansible Deployment Target
 *   **OS:** Ubuntu/Debian (systemd based).
 *   **Access:** SSH with sudo privileges.
-*   **Ansible:** Installed locally to run the playbooks.
+*   **Ansible:** Install Ansible with the `community.general` collection on the controller. The playbook builds for Linux amd64 or arm64 according to the gateway architecture.
 
 ## Configuration
 
@@ -46,7 +47,7 @@ It runs as a system service or a rootless Podman container on Linux servers, pro
 Create a `.env` file in the root directory to define your deployment target:
 
 ```bash
-cp .env-sample .env
+cp -n .env-sample .env
 ```
 
 **Content:**
@@ -58,14 +59,17 @@ SSH_PORT=22
 ### 2. Service Configuration (`config.yml`)
 The shipped `config.yml` accepts DNS from loopback only and has no whitelist exceptions. **Before deploying to WireGuard**, set `allowed_clients` to your actual tunnel network. For example, use `allowed_clients: [10.99.0.0/24]` if that is the network assigned to your peers. The `WG=yes` flag configures the firewall and service dependencies. It does not grant DNS access.
 
-For Ansible, keep your settings in a private, Git-ignored file. If you already have a production configuration, start from that file to preserve your settings. For a new installation, run the following from the repository root.
+**New WireGuard gateway** — For a gateway at `10.99.0.1` with peers in `10.99.0.0/24`, run these commands from the repository root. Substitute your actual peer subnet and a real peer IP. Setup creates a private `config.local.yml` and refuses to replace an existing file. The personal dashboard and admin listener remain disabled.
 
 ```bash
-cp -n config.yml config.local.yml
-export DNSFILTER_CONFIG="$PWD/config.local.yml"
+make setup-wg WG_NETWORK=10.99.0.0/24
+make check WG=yes PEER=10.99.0.2
+make preflight WG=yes
 ```
 
-Edit `config.local.yml` before deploying. To keep this selection across shells, set `DNSFILTER_CONFIG=/absolute/path/to/config.local.yml` in `.env`. Both `make deploy` and `make deploy-config` fall back to `config.yml` when the variable is unset or empty.
+**Existing gateway** — Skip `setup-wg`. Keep your current YAML and set `DNSFILTER_CONFIG=/absolute/path/to/your.yml` in `.env`. Run the check and preflight commands above. After reviewing the output, use `make deploy WG=yes` to install or upgrade. See the [WireGuard guide](docs/wireguard-setup.md) for troubleshooting and recovery.
+
+Make uses `DNSFILTER_CONFIG` when specified. With `WG=yes` it otherwise selects `config.local.yml` if present, falling back to `config.yml`. Without WireGuard, the default is `config.yml`. The commands print the selected path. If invoking Ansible directly, export `DNSFILTER_CONFIG` to select a private file.
 
 The shipped defaults include the following settings.
 
@@ -138,7 +142,7 @@ The proxy removes upstream EDNS padding and limits UDP replies to the client's a
 
 ### WireGuard dashboard
 
-See [dashboard setup and access controls](docs/dashboard.md) to enable the personal page at `http://10.99.0.1/`. It keeps recent blocks and counters in memory for each eligible tunnel address. A separate HTTPS listener provides policy management and aggregate diagnostics. Admin access requires SQLite, an explicit admin CIDR, a certificate and a password hash. Configure host ingress on wg0 before enabling either listener.
+See [dashboard setup and access controls](docs/dashboard.md) to enable the personal page at `http://10.99.0.1/`. It keeps recent blocks and counters in memory for each eligible tunnel address. Expand a [block explanation](docs/dashboard.md#understand-a-block) to see the evidence recorded at the time of the request. A separate HTTPS listener provides policy management and aggregate diagnostics. Admin access requires SQLite, an explicit admin CIDR, a certificate and a password hash. Configure host ingress on wg0 before enabling either listener.
 
 ### Optional SQLite storage
 
@@ -159,7 +163,7 @@ Startup checks integrity, schema history and available space before serving. It 
 
 ### Filtering profiles by network
 
-Use [network profiles](docs/profiles.md) to apply policies to WireGuard ranges or individual devices. Enable SQLite and `profiles.enabled`, then preview and apply assignments in the HTTPS admin area or through the CLI. The gateway policy remains the default. Profile selection never grants access.
+Use [network profiles](docs/profiles.md) to apply policies to WireGuard ranges or individual devices. Enable SQLite and `profiles.enabled`, then open **Administration → Profiles**. Create a profile, assign a device or network and choose **Preview changes**. Compare a test IP and optional domain before choosing **Apply changes**. Advanced YAML and the CLI remain available. The gateway policy remains the default. Profile selection never grants access.
 
 ### Local filtering and public lists
 
@@ -231,7 +235,7 @@ make build
 
 Deployment is handled via **Ansible**, wrapped by Make commands for convenience. The playbook handles dependencies (`ufw`, `libcap`), optional WireGuard firewall rules, and systemd configuration. DNS client access is enforced by the service's `allowed_clients` setting even if UFW is inactive.
 
-The candidate configuration is checked before changing the running service or system DNS. After activation, the playbook probes actual DNS responses over UDP and TCP. Selecting local system DNS additionally requires a successful probe of `127.0.0.1:53`. A failure triggers rollback of the binary, configuration, unit, resolver file (including symlinks), and service state.
+Full deployments and config-only updates run the [gateway preflight](docs/wireguard-setup.md) before changing files, firewall rules, the running service or system DNS. To preview a full deployment independently, use `make preflight` with the same `WG` value. After activation, the playbook probes actual DNS responses over UDP and TCP. Selecting local system DNS additionally requires a successful probe of `127.0.0.1:53`. A failure triggers rollback of the binary, configuration, unit, resolver file (including symlinks), and service state.
 
 On a failed first install, rollback verifies that the service is stopped and disabled before removing its unit. If rollback fails, the error identifies the failed task and the staging directory containing the files for manual recovery.
 
@@ -244,7 +248,7 @@ The checks are also available directly:
 
 `-checkConfig` validates without opening listeners and prints the configured listen address as JSON. `-checkDNS` checks both transports by querying the root NS records. The local deployment tests simulate the service manager and readiness outcomes while exercising real Ansible file operations and the binary's configuration validator.
 
-With storage enabled, Ansible checks the schema and available space before live changes. It provisions the default state directory for the service user. For a custom location, set `target_state_dir` to the dedicated parent or provision it yourself. A binary upgrade stops the writer and takes a temporary snapshot of existing state. Failed activation restores the snapshot before restarting the old service. An incomplete rollback reports the retained recovery paths. Config-only updates preserve the database.
+With storage enabled, Ansible checks compatibility and space and rehearses migration and policy loading on a private SQLite copy before live changes. It provisions the default state directory for the service user. For a custom location, set `target_state_dir` to the dedicated parent or provision it yourself. A binary upgrade stops the writer and takes a temporary snapshot of existing state. Failed activation restores the snapshot before restarting the old service. An incomplete rollback reports the retained recovery paths. Config-only updates preserve the database.
 
 ### Full Deployment
 Builds the binary, uploads it, installs system dependencies, and restarts the service.
@@ -271,7 +275,7 @@ make deploy-config
 
 Use a full deployment when upgrading the binary/configuration schema or changing the WireGuard service dependency. Config-only updates preserve the installed unit.
 
-When upgrading an older installation, run `make deploy` once before `make deploy-config`: the installed binary must support `-checkConfig` and `-checkDNS` for config-only updates.
+When upgrading an older installation, run `make deploy` once before `make deploy-config`. Use `WG=yes` on both commands for WireGuard. The installed binary must support `-checkGateway` for config-only updates, introduced in v0.7.0.
 
 ## Container Deployment with dryaf/deploy
 

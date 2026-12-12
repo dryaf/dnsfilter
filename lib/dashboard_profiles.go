@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 )
 
 type profilePage struct {
+	profileGuide
 	Problem                                          string
 	ActiveLists                                      []string
 	ProfilesEnabled                                  bool
@@ -66,31 +68,76 @@ func (d *dashboard) editProfiles(w http.ResponseWriter, r *http.Request, s sessi
 	// Textarea submission expands LF to CRLF. Count the same bytes as the
 	// preview's normalized YAML, after the encoded request size check.
 	raw := strings.ReplaceAll(r.PostForm.Get("document"), "\r\n", "\n")
+	action := r.PostForm.Get("action")
+	if len(r.PostForm["action"]) != 1 || len(r.PostForm["document"]) != 1 {
+		http.Error(w, "Supply one document and one action", http.StatusBadRequest)
+		return
+	}
+	if action == "apply" {
+		d.applyProfiles(w, r, s, expected, raw)
+		return
+	}
+	v := adminPage{Tab: "/profiles", CSRF: s.csrf, Settings: policy.Settings{Revision: expected}}
+	d.profileEditor(&v)
+	v.Document = raw
+	if action == "yaml" || (action == "revise" && r.PostForm.Get("editor") != "guided") {
+		v.Screen = "yaml"
+	} else {
+		d.prepareEditor(&v, r.PostForm)
+	}
 	if expected != m.Settings().Revision {
+		d.staleDraft(w, s, &v, action, raw)
+		return
+	}
+	if v.Problem != "" {
+		renderStatus(w, "admin", v, http.StatusUnprocessableEntity)
+		return
+	}
+	renderPage(w, "admin", v)
+}
+
+func (d *dashboard) staleDraft(w http.ResponseWriter, s session, v *adminPage, action, raw string) {
+	// Keep invalid fields until the operator can correct them. The old
+	// revision forces a comparison on the next submission.
+	if v.Problem != "" && (v.Screen == "profile" || v.Screen == "rule" || v.Screen == "assignment") {
+		v.Problem += " The policy also changed. Correct the draft to compare it with the saved version."
+		renderStatus(w, "admin", v, http.StatusConflict)
+		return
+	}
+	// Preserve the submitted text for read-only actions, and the complete
+	// modified draft for successful row edits. Neither carries approval.
+	switch action {
+	case "preview", "revise", "test", "guided":
+		v.Document = raw
+	}
+	d.profileConflict(w, s, v.Revision, v.Document)
+}
+
+func (d *dashboard) applyProfiles(w http.ResponseWriter, r *http.Request, s session, expected int64, raw string) {
+	m := d.proxy.manager.Load()
+	err := m.ApplyProfiles(r.Context(), raw, expected, r.PostForm.Get("checksum"))
+	if errors.Is(err, policy.ErrConflict) {
 		d.profileConflict(w, s, expected, raw)
 		return
 	}
-	switch r.PostForm.Get("action") {
-	case "preview", "revise":
-		d.reviewProfiles(w, r, s, expected, raw)
-	case "apply":
-		err := m.ApplyProfiles(r.Context(), raw, expected, r.PostForm.Get("checksum"))
-		if errors.Is(err, policy.ErrConflict) {
-			d.profileConflict(w, s, expected, raw)
-			return
+	if err != nil {
+		v := adminPage{Tab: "/profiles", CSRF: s.csrf, Settings: policy.Settings{Revision: expected}}
+		d.profileEditor(&v)
+		v.Screen, v.Document = "yaml", raw
+		v.Problem = "Changes could not be saved. Check the available lists and rules, then preview again."
+		if errors.Is(err, policy.ErrExpiredProfileRule) {
+			v.Problem = err.Error() + ". Remove or renew this rule and preview again."
 		}
-		if err != nil {
-			v := adminPage{Tab: "/profiles", CSRF: s.csrf, Settings: policy.Settings{Revision: expected}}
-			d.profileEditor(&v)
-			v.Document = raw
-			v.Problem = "Changes could not be saved. Check the available lists and rules, then preview again."
-			renderStatus(w, "admin", v, http.StatusUnprocessableEntity)
-			return
+		if r.PostForm.Get("editor") == "guided" {
+			if view, reviewErr := m.ReviewProfiles(raw); reviewErr == nil {
+				v.Screen, v.Dirty = "", true
+				v.overview(view.Draft(), d.proxy.Config)
+			}
 		}
-		http.Redirect(w, r, "/admin/profiles", http.StatusSeeOther)
-	default:
-		http.Error(w, "Unknown profile action", http.StatusBadRequest)
+		renderStatus(w, "admin", v, http.StatusUnprocessableEntity)
+		return
 	}
+	http.Redirect(w, r, "/admin/profiles", http.StatusSeeOther)
 }
 
 // Never transfer an approval to a newer revision. Return an editable draft
@@ -99,7 +146,7 @@ func (d *dashboard) profileConflict(w http.ResponseWriter, s session, expected i
 	m := d.proxy.manager.Load()
 	v := adminPage{Tab: "/profiles", CSRF: s.csrf, Settings: m.Settings()}
 	d.profileEditor(&v)
-	v.Document = raw
+	v.Screen, v.Document = "yaml", raw
 	v.PreviousRevision = expected
 	v.Problem = "Your changes were not applied. Compare your draft with the saved configuration, then review again."
 	saved, err := m.Snapshot().Profiles().YAML()
@@ -111,33 +158,108 @@ func (d *dashboard) profileConflict(w http.ResponseWriter, s session, expected i
 }
 
 func (d *dashboard) profileEditor(v *adminPage) {
-	v.ProfilesEnabled = d.proxy.Config.Profiles.Enabled
+	cfg := d.proxy.Config
+	v.ProfilesEnabled = cfg.Profiles.Enabled
+	v.DefaultPrimary, v.DefaultAds = cfg.defaultPrimary(), cfg.defaultAds()
+	v.Roles = cfg.ProfileOptions().Resolvers
 	for _, src := range d.proxy.manager.Load().Sources() {
-		if src.Enabled && src.Active != 0 {
+		if src.Enabled && src.Active != 0 && src.Entries > 0 {
 			v.ActiveLists = append(v.ActiveLists, src.Name)
 		}
 	}
 }
 
-func (d *dashboard) reviewProfiles(w http.ResponseWriter, r *http.Request, s session, expected int64, raw string) {
-	v := adminPage{Tab: "/profiles", CSRF: s.csrf, Settings: policy.Settings{Revision: expected}}
-	d.profileEditor(&v)
-	v.Document = raw
-	if r.PostForm.Get("action") == "revise" {
-		renderPage(w, "admin", v)
-		return
-	}
-	review, err := d.proxy.manager.Load().PreviewProfiles(raw)
+// A single form carries the complete draft through each step. A row edit
+// never trusts a separate client-supplied "saved" policy or writes state.
+func (d *dashboard) prepareEditor(v *adminPage, form url.Values) {
+	m := d.proxy.manager.Load()
+	view, err := m.ReviewProfiles(v.Document)
 	if err != nil {
-		v.Problem = err.Error()
-		renderStatus(w, "admin", v, http.StatusUnprocessableEntity)
+		v.Screen, v.Problem, v.Field = "yaml", err.Error(), "document"
 		return
 	}
-	if expected != review.Revision {
-		d.profileConflict(w, s, expected, raw)
+	action := form.Get("action")
+	v.Advanced = form.Get("editor") != "guided"
+	switch action {
+	case "preview", "test":
+		d.showReview(v, view, form)
+	case "guided", "revise":
+		v.Masked = view.Masked
+	default:
+		doc := view.Draft()
+		v.Dirty = changed(view)
+		v.overview(doc, d.proxy.Config)
+		if !v.mutate(&doc, form, d.proxy.now()) {
+			return
+		}
+		raw, err := doc.YAML()
+		if err == nil {
+			view, err = m.ReviewProfiles(raw)
+		}
+		if err != nil {
+			v.Problem, v.Notice = err.Error(), ""
+			return
+		}
+		v.Screen, v.Field = "", ""
+		if action == "save-rule" {
+			d.showReview(v, view, form)
+			return
+		}
+	}
+	v.Document = view.Document
+	v.Dirty = changed(view)
+	if !v.Dirty {
+		v.Notice = ""
+	}
+	v.overview(view.Draft(), d.proxy.Config)
+}
+
+func changed(view policy.ProfileReview) bool {
+	saved, err := view.Saved.Profiles().YAML()
+	return err != nil || saved != view.Document
+}
+
+func (d *dashboard) showReview(v *adminPage, view policy.ProfileReview, form url.Values) {
+	v.Review, v.Document = &view.ProfilePreview, view.Document
+	v.Masked = view.Masked
+	doc := view.Draft()
+	v.overview(doc, d.proxy.Config)
+	v.Changes = changes(view.Saved.Profiles(), doc)
+	instant := d.proxy.now()
+	if err := view.CheckExpiry(instant); err != nil {
+		v.Problem = err.Error() + ". Choose Keep editing and remove the expired rule."
 		return
 	}
-	v.Review = &review
-	v.Document = review.Document
-	renderPage(w, "admin", v)
+	if form.Get("action") != "test" {
+		return
+	}
+	v.ExampleIP = strings.TrimSpace(form.Get("address"))
+	v.Domain = strings.TrimSpace(form.Get("domain"))
+	ip, err := netip.ParseAddr(v.ExampleIP)
+	if err != nil || ip.Zone() != "" {
+		v.Field, v.Problem = "address", "Enter a single IPv4 or IPv6 address."
+		return
+	}
+	ip = ip.Unmap()
+	if !d.proxy.Config.allowsClient(&net.UDPAddr{IP: ip.AsSlice()}) {
+		v.Refused = true
+		return
+	}
+	if v.Domain != "" {
+		name, err := policy.Canonical(v.Domain)
+		if err != nil {
+			v.Field, v.Problem = "domain", "Enter a valid domain such as example.org or leave it empty."
+			return
+		}
+		v.Domain = name
+	}
+	now := instant.Unix()
+	for _, snap := range []*policy.Snapshot{view.Saved, view.Proposed} {
+		pl := d.proxy.Config.planAt(snap, v.Domain, ip, now)
+		row := trialResult{Selection: pl.profile, Primary: pl.primary, Ads: pl.mode, Whitelist: pl.whitelist, Match: pl.decision, CheckAds: pl.ads}
+		if pl.public {
+			row.Lists = snap.ListIDs(pl.profile)
+		}
+		v.Results = append(v.Results, row)
+	}
 }
