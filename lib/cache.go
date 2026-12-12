@@ -12,12 +12,14 @@ import (
 )
 
 type CacheEntry struct {
+	decision decision
 	Msg      *dns.Msg
 	StoredAt time.Time
 	Expires  time.Time
 }
 
 type DNSCache struct {
+	now      func() time.Time
 	items    map[string]CacheEntry
 	mu       sync.RWMutex
 	capacity int
@@ -29,6 +31,7 @@ func NewDNSCache(capacity int, minTTL uint32) *DNSCache {
 		capacity = 1000
 	}
 	return &DNSCache{
+		now:      time.Now,
 		items:    make(map[string]CacheEntry),
 		capacity: capacity,
 		minTTL:   minTTL,
@@ -61,20 +64,25 @@ func (c *DNSCache) GenerateRequestKey(m *dns.Msg) string {
 }
 
 func (c *DNSCache) Get(key string) *dns.Msg {
+	msg, _ := c.get(key)
+	return msg
+}
+
+func (c *DNSCache) get(key string) (*dns.Msg, decision) {
 	if key == "" {
-		return nil
+		return nil, decision{}
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	entry, found := c.items[key]
 	if !found {
-		return nil
+		return nil, decision{}
 	}
 
-	now := time.Now()
+	now := c.now()
 	if !now.Before(entry.Expires) {
-		return nil
+		return nil, decision{}
 	}
 
 	// We must clone the message to ensure thread safety and to modify IDs/TTLs later
@@ -85,11 +93,15 @@ func (c *DNSCache) Get(key string) *dns.Msg {
 	elapsed := max(0, now.Sub(entry.StoredAt)/time.Second)
 	ageResponseTTL(msg, uint64(elapsed))
 
-	return msg
+	return msg, entry.decision
 }
 
 // Set stores positive or SOA-backed negative responses within their valid lifetime.
 func (c *DNSCache) Set(key string, msg *dns.Msg) {
+	c.set(key, msg, decision{outcome: ordinary, source: "cache"})
+}
+
+func (c *DNSCache) set(key string, msg *dns.Msg, d decision) {
 	if key == "" {
 		return
 	}
@@ -113,6 +125,7 @@ func (c *DNSCache) Set(key string, msg *dns.Msg) {
 			extra = append(extra, rr)
 		}
 	}
+	clear(cached.Extra[len(extra):])
 	cached.Extra = extra
 
 	c.mu.Lock()
@@ -126,8 +139,9 @@ func (c *DNSCache) Set(key string, msg *dns.Msg) {
 		}
 	}
 
-	now := time.Now()
+	now := c.now()
 	c.items[key] = CacheEntry{
+		decision: d,
 		Msg:      cached,
 		StoredAt: now,
 		Expires:  now.Add(time.Duration(minTTL) * time.Second),
@@ -151,7 +165,7 @@ func (c *DNSCache) prune() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	now := time.Now()
+	now := c.now()
 	for key, entry := range c.items {
 		if now.After(entry.Expires) {
 			delete(c.items, key)

@@ -56,7 +56,7 @@ func runMain(args []string) error {
 	wgFlag := flags.Bool("wg", false, "Set to true to require wg-quick@wg0.service")
 	checkConfig := flags.Bool("checkConfig", false, "Validate configuration without starting listeners; print the listen address as JSON.")
 	checkDNS := flags.String("checkDNS", "", "Check UDP and TCP DNS at this local address and exit.")
-	admin := flags.String("admin", "", "Local policy command: list, export, add, refresh, enable, disable, remove, rollback, check, rules, allow, deny, revoke. Put flags before the command.")
+	admin := flags.String("admin", "", "Local command: statistics, observations, purge-observations, list, export, add, refresh, enable, disable, remove, rollback, check, rules, allow, deny, revoke. Put flags before the command.")
 	offline := flags.Bool("offline", false, "Run -admin with exclusive database ownership while stopped.")
 	checkDB := flags.Bool("checkDatabase", false, "Check database compatibility and free space without migrating.")
 	backup := flags.String("backupDatabase", "", "Back up the stopped service's database to a new absolute path.")
@@ -250,7 +250,7 @@ func adminCommand(file string, offline bool, args []string) (err error) {
 	defer cancel()
 	var result any
 	if offline {
-		store, openErr := storage.Open(ctx, cfg.Database.Path)
+		store, openErr := storage.OpenWithRetention(ctx, cfg.Database.Path, cfg.Database.Retention)
 		if openErr != nil {
 			return openErr
 		}

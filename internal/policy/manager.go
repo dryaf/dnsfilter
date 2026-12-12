@@ -41,6 +41,7 @@ type Manager struct {
 	client       *http.Client
 	mu           sync.Mutex
 	current      atomic.Pointer[Snapshot]
+	listStats    atomic.Pointer[ListMetrics]
 	sources      []Source
 	jobs         singleflight.Group
 	requireLists bool
@@ -133,6 +134,7 @@ func (m *Manager) commit(ctx context.Context, kind rebuild, apply func(*sql.Tx) 
 		return err
 	}
 	m.sources = sources
+	m.sampleLists(sources)
 	if next != nil {
 		m.current.Store(next)
 	}
@@ -309,9 +311,11 @@ func (m *Manager) change(ctx context.Context, action, name string) error {
 }
 
 func (m *Manager) cleanup(ctx context.Context) error {
+	if err := m.store.PruneHistory(ctx, time.Now()); err != nil {
+		return err
+	}
 	return m.store.Write(ctx, func(tx *sql.Tx) error {
 		for _, q := range []string{
-			"DELETE FROM update_history WHERE id IN (SELECT id FROM update_history WHERE checked<unixepoch()-2592000 LIMIT 2000)",
 			"DELETE FROM custom_rules WHERE (domain,scope) IN (SELECT domain,scope FROM custom_rules WHERE expires>0 AND expires<=unixepoch() LIMIT 2000)",
 			"DELETE FROM domains WHERE id IN (SELECT id FROM domains WHERE NOT EXISTS (SELECT 1 FROM domain_sources WHERE domain=domains.id) AND NOT EXISTS (SELECT 1 FROM custom_rules WHERE domain=domains.id) LIMIT 10000)",
 		} {
@@ -354,4 +358,45 @@ func (m *Manager) export(ctx context.Context, name string) (any, error) {
 		return nil, errors.New("revision changed during export")
 	}
 	return map[string]any{"revision": source.Active, "format": source.Format, "domains": names}, nil
+}
+
+// ListMetrics contains only aggregate sizes and update health.
+type ListMetrics struct {
+	Active  int   `json:"active_lists"`
+	Entries int   `json:"active_list_entries"`
+	Failed  int   `json:"lists_with_errors"`
+	Pending int   `json:"lists_pending"`
+	Age     int64 `json:"oldest_update_age_seconds"`
+	oldest  int64
+}
+
+func (m *Manager) sampleLists(sources []Source) {
+	var metrics ListMetrics
+	for _, s := range sources {
+		if !s.Enabled {
+			continue
+		}
+		if s.Failures > 0 {
+			metrics.Failed++
+		}
+		if s.Active == 0 {
+			metrics.Pending++
+			continue
+		}
+		metrics.Active++
+		metrics.Entries += s.Entries
+		if metrics.oldest == 0 || s.Success < metrics.oldest {
+			metrics.oldest = s.Success
+		}
+	}
+	m.listStats.Store(&metrics)
+}
+
+// Metrics avoids waiting for an ongoing refresh or an admin transaction.
+func (m *Manager) Metrics() ListMetrics {
+	stats := *m.listStats.Load()
+	if stats.oldest > 0 {
+		stats.Age = max(0, time.Now().Unix()-stats.oldest)
+	}
+	return stats
 }

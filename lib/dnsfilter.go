@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -38,10 +39,12 @@ type Proxy interface {
 var _ Proxy = (*DNSFilter)(nil)
 
 type DNSFilter struct {
-	Config  *Config
-	Cache   *DNSCache
-	stats   *Stats
-	manager atomic.Pointer[policy.Manager]
+	Config    *Config
+	Cache     *DNSCache
+	stats     *Stats
+	manager   atomic.Pointer[policy.Manager]
+	reporting accounting
+	collector atomic.Pointer[collector]
 }
 
 type Stats struct {
@@ -70,8 +73,14 @@ func (p *DNSFilter) metricsHandler(store *storage.Store) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		result := struct {
 			Stats
-			Database *storage.Metrics `json:"database,omitempty"`
-		}{Stats: p.stats.snapshot()}
+			DecisionMetrics
+			Lists    *policy.ListMetrics `json:"blocklists,omitempty"`
+			Database *storage.Metrics    `json:"database,omitempty"`
+		}{Stats: p.stats.snapshot(), DecisionMetrics: p.reporting.metrics()}
+		if m := p.manager.Load(); m != nil {
+			lists := m.Metrics()
+			result.Lists = &lists
+		}
 		if store != nil {
 			sample := store.Metrics()
 			result.Database = &sample
@@ -212,11 +221,11 @@ func (p *DNSFilter) RunContext(parent context.Context) (runErr error) {
 
 	// No worker starts until every listener is bound and storage is ready.
 	var store *storage.Store
+	if err := p.Config.validateStorage(); err != nil {
+		return err
+	}
 	if cfg := p.Config.Database; cfg.Enabled {
-		if err = cfg.validate(); err != nil {
-			return err
-		}
-		store, err = storage.Open(parent, cfg.Path)
+		store, err = storage.OpenWithRetention(parent, cfg.Path, cfg.Retention)
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}
@@ -259,11 +268,14 @@ func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.Pack
 		defer func() { _ = admin.Close() }()
 		p.manager.Store(manager)
 		defer p.manager.Store(nil)
+		stopCollector := p.startCollector(store)
+		defer stopCollector()
 	}
 	var metricsServer *http.Server
 	if metricsListener != nil {
 		metricsServer = &http.Server{
 			Handler:           p.metricsHandler(store),
+			ErrorLog:          log.New(httpDiagnostics{}, "", 0),
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      5 * time.Second,
 			IdleTimeout:       30 * time.Second,
@@ -330,7 +342,7 @@ func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.Pack
 }
 
 func shutdownServers(metricsServer *http.Server, listeners []dnsListener) error {
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	var shutdownErrors []error
 	if metricsServer != nil {
@@ -357,11 +369,20 @@ func (p *DNSFilter) Resolve(w dns.ResponseWriter, r *dns.Msg) {
 }
 
 func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter, r *dns.Msg) {
-	// Panic Recovery Middleware
+	var admitted bool
+	var at time.Time
+	var result resolution
 	defer func() {
-		if r := recover(); r != nil {
+		if recover() != nil {
 			atomic.AddUint64(&p.stats.ErrorsTotal, 1)
-			slog.Error("panic recovered", "err", r)
+			slog.Error("DNS handler panic recovered")
+			result = resolution{}
+		}
+		if admitted {
+			if result.decision.outcome == "" {
+				result.decision = decision{outcome: failure, source: "resolver"}
+			}
+			p.record(r.Question[0], result, at)
 		}
 	}()
 
@@ -385,35 +406,27 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	clientIP, _, _ := net.SplitHostPort(w.RemoteAddr().String())
-	q := r.Question[0]
-
-	transport := "udp"
-	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
-		transport = "tcp"
-	}
-
-	reqLogger := slog.With(
-		"id", r.Id,
-		"domain", q.Name,
-		"client_ip", clientIP,
-		"proto", transport,
-		"type", dns.TypeToString[q.Qtype],
-	)
-
-	resolvedMsg, err := p.lookup(ctx, r, reqLogger, true)
+	admitted = reportable(r, w.RemoteAddr())
+	at = p.now()
+	var err error
+	result, err = p.resolve(ctx, r, slog.Default(), true)
 	if err != nil {
 		atomic.AddUint64(&p.stats.ErrorsTotal, 1)
-		reqLogger.Error("resolve_domain failed", "error", err)
-		dnsErr := new(dns.Msg)
-		dnsErr.SetRcode(r, dns.RcodeServerFailure)
-		_ = writeDNSResponse(w, r, dnsErr)
-		return
+		slog.Error("DNS resolution failed")
+		result.msg = new(dns.Msg).SetRcode(r, dns.RcodeServerFailure)
 	}
+	if err := writeDNSResponse(w, r, result.msg); err != nil {
+		slog.Error("DNS response write failed")
+	}
+}
 
-	if err := writeDNSResponse(w, r, resolvedMsg); err != nil {
-		reqLogger.Error("write_msg failed", "error", err)
-	}
+// net/http's default error log can include remote addresses, header data
+// and panic values. Keep a diagnostic without copying any of those fields.
+type httpDiagnostics struct{}
+
+func (httpDiagnostics) Write(data []byte) (int, error) {
+	slog.Warn("metrics HTTP server diagnostic")
+	return len(data), nil
 }
 
 // writeDNSResponse applies the current client's EDNS and transport limits to
@@ -475,19 +488,19 @@ func (p *DNSFilter) ResolveDomain(ctx context.Context, domain string, originalMs
 	return p.lookup(ctx, m, logger, false)
 }
 
-func (p *DNSFilter) upstream(ctx context.Context, request *dns.Msg, logger *slog.Logger, pl lookupPlan) (*dns.Msg, error) {
+func (p *DNSFilter) upstream(ctx context.Context, request *dns.Msg, logger *slog.Logger, pl lookupPlan) (resolution, error) {
 	m := request.Copy()
 	if pl.whitelist {
 		resolver := p.Config.Resolvers["resolver_unfiltered"]
 		if resolver == nil {
-			return nil, errors.New("resolver_unfiltered not found for whitelisted domain")
+			return resolution{}, errors.New("resolver_unfiltered not found for whitelisted domain")
 		}
-		logger.Info("domain is whitelisted", "resolver", resolver.Name)
+		logger.Debug("whitelist match")
 		result := resolveSafely(ctx, resolver, m, logger)
 		if result.err != nil {
-			return nil, fmt.Errorf("failed to resolve whitelisted domain: %w", result.err)
+			return resolution{}, fmt.Errorf("failed to resolve whitelisted domain: %w", result.err)
 		}
-		return result.msg, nil
+		return resolution{msg: result.msg, decision: classify(result.msg, "whitelist")}, nil
 	}
 	// Ask filtering upstreams for EDE even for legacy clients. The downstream
 	// writer removes OPT when the client did not request EDNS. Signed queries
@@ -498,7 +511,7 @@ func (p *DNSFilter) upstream(ctx context.Context, request *dns.Msg, logger *slog
 
 	firstResolver, err := p.getPrimaryResolver()
 	if err != nil {
-		return nil, err
+		return resolution{}, err
 	}
 
 	return p.resolveConcurrently(ctx, m, firstResolver, logger, pl.ads)
@@ -544,11 +557,10 @@ func resolveSafely(ctx context.Context, resolver *Resolver, m *dns.Msg, logger *
 	if resolver == nil {
 		return resolveResult{err: errors.New("resolver is missing")}
 	}
-	logger = logger.With("resolver", resolver.Name)
 	defer func() {
 		if rec := recover(); rec != nil {
-			logger.Error("panic in resolver", "err", rec)
-			result = resolveResult{err: fmt.Errorf("panic in resolver: %v", rec)}
+			logger.Error("resolver panic recovered")
+			result = resolveResult{err: errors.New("resolver panic")}
 		}
 	}()
 	result.msg, result.gotFiltered, result.err = resolver.resolve(ctx, m.Copy(), logger)
@@ -556,12 +568,12 @@ func resolveSafely(ctx context.Context, resolver *Resolver, m *dns.Msg, logger *
 	return result
 }
 
-func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary *Resolver, logger *slog.Logger, withAds bool) (*dns.Msg, error) {
+func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary *Resolver, logger *slog.Logger, withAds bool) (resolution, error) {
 	resolvers := []*Resolver{primary}
 	if withAds {
 		ads := p.Config.Resolvers["resolver_anti_ads"]
 		if ads == nil {
-			return nil, errors.New("resolver_anti_ads not found")
+			return resolution{}, errors.New("resolver_anti_ads not found")
 		}
 		resolvers = append(resolvers, ads)
 	}
@@ -580,16 +592,16 @@ func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary
 	wg.Wait()
 	ageResolveResults(results)
 
-	// A confirmed block is safe to return even when another upstream failed.
-	for _, result := range results {
+	// Preserve selection precedence, including ordinary NXDOMAIN.
+	for i, result := range results {
 		if result.gotFiltered {
 			atomic.AddUint64(&p.stats.BlockedTotal, 1)
-			return result.msg, nil
+			return p.selected(results, i), nil
 		}
 	}
 	for i, result := range results {
 		if result.err != nil {
-			return nil, fmt.Errorf("resolver %s failed: %w", resolvers[i].Name, result.err)
+			return resolution{}, fmt.Errorf("resolver %s failed: %w", resolvers[i].Name, result.err)
 		}
 	}
 	primaryMsg := results[0].msg
@@ -598,29 +610,40 @@ func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary
 	if primaryMsg.Rcode == dns.RcodeSuccess && withAds {
 		adsMsg := results[1].msg
 		if adsMsg.Rcode != dns.RcodeSuccess || adsMsg.Truncated {
-			return nil, fmt.Errorf("ads filter did not complete: rcode=%s truncated=%t", dns.RcodeToString[adsMsg.Rcode], adsMsg.Truncated)
+			return resolution{}, fmt.Errorf("ads filter did not complete: rcode=%s truncated=%t", dns.RcodeToString[adsMsg.Rcode], adsMsg.Truncated)
 		}
 		if primaryMsg.IsTsig() != nil {
-			return nil, errors.New("cannot combine a signed response with an ads filter verdict")
+			return resolution{}, errors.New("cannot combine a signed response with an ads filter verdict")
 		}
 		primaryTTL, _ := responseTTL(primaryMsg)
 		adsTTL, _ := responseTTL(adsMsg)
 		// A verdict without a cacheable lifetime authorizes only this lookup.
 		limitResponseTTL(primaryMsg, min(primaryTTL, adsTTL))
 	}
-	return primaryMsg, nil
+	return p.selected(results, 0), nil
 }
 
 // Config Definitions
 
 // DatabaseConfig enables local state without changing the DNS lookup path.
 type DatabaseConfig struct {
-	Enabled         bool          `yaml:"enabled"`
-	Path            string        `yaml:"path"`
-	CleanupInterval time.Duration `yaml:"cleanup_interval"`
+	FlushInterval   time.Duration     `yaml:"flush_interval"`
+	Retention       storage.Retention `yaml:"retention"`
+	Enabled         bool              `yaml:"enabled"`
+	Path            string            `yaml:"path"`
+	CleanupInterval time.Duration     `yaml:"cleanup_interval"`
 }
 
 func (c DatabaseConfig) validate() error {
+	// A programmatically constructed legacy config may omit both fields.
+	if c.Retention != (storage.Retention{}) || c.FlushInterval != 0 {
+		if c.FlushInterval <= 0 {
+			return errors.New("database.flush_interval must be positive")
+		}
+		if err := c.Retention.Validate(); err != nil {
+			return err
+		}
+	}
 	if c.Enabled || c.Path != "" {
 		if !filepath.IsAbs(c.Path) || filepath.Clean(c.Path) != c.Path || c.Path == "/" || strings.ContainsRune(c.Path, 0) {
 			return errors.New("database.path must be a clean absolute file path")
@@ -634,13 +657,14 @@ func (c DatabaseConfig) validate() error {
 
 // Config contains the DNS service settings and named upstream resolvers.
 type Config struct {
-	Blocklists     policy.Config  `yaml:"blocklists"`
-	Database       DatabaseConfig `yaml:"database"`
-	ListenAddr     string         `yaml:"listen_addr"`
-	MetricsAddr    string         `yaml:"metrics_addr"`
-	RequestTimeout time.Duration  `yaml:"request_timeout"`
-	CacheSize      int            `yaml:"cache_size"`
-	AllowedClients []string       `yaml:"allowed_clients"`
+	Statistics     StatisticsConfig `yaml:"statistics"`
+	Blocklists     policy.Config    `yaml:"blocklists"`
+	Database       DatabaseConfig   `yaml:"database"`
+	ListenAddr     string           `yaml:"listen_addr"`
+	MetricsAddr    string           `yaml:"metrics_addr"`
+	RequestTimeout time.Duration    `yaml:"request_timeout"`
+	CacheSize      int              `yaml:"cache_size"`
+	AllowedClients []string         `yaml:"allowed_clients"`
 	clientNetworks []*net.IPNet
 
 	FilterMalware bool `yaml:"filter_malware"`
@@ -661,6 +685,8 @@ func ConfigFromFile(path string) (*Config, error) {
 	c := &Config{Blocklists: policy.Defaults(), Database: DatabaseConfig{
 		Path:            "/var/lib/dnsfilter/dnsfilter.db",
 		CleanupInterval: time.Hour,
+		FlushInterval:   5 * time.Second,
+		Retention:       storage.DefaultRetention(),
 	}}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
@@ -681,7 +707,7 @@ func (c *Config) Validate() error {
 	if err := c.Blocklists.Validate(c.Database.Enabled); err != nil {
 		return err
 	}
-	if err := c.Database.validate(); err != nil {
+	if err := c.validateStorage(); err != nil {
 		return err
 	}
 	if err := validateListenAddress(c.ListenAddr); err != nil {
@@ -719,6 +745,13 @@ func (c *Config) Validate() error {
 		c.Whitelist[i] = dns.CanonicalName(domain)
 	}
 	return nil
+}
+
+func (c *Config) validateStorage() error {
+	if c.Statistics.enabled() && !c.Database.Enabled {
+		return errors.New("statistics collection requires database.enabled")
+	}
+	return c.Database.validate()
 }
 
 func (c *Config) validateResolvers() error {

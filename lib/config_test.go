@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dryaf/dnsfilter/internal/storage"
 )
 
 func TestConfigRejectsUnusableConfigurations(t *testing.T) {
@@ -83,7 +85,7 @@ func TestDatabaseDefaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := DatabaseConfig{Enabled: enabled, Path: "/var/lib/dnsfilter/dnsfilter.db", CleanupInterval: time.Hour}
+		want := DatabaseConfig{Enabled: enabled, Path: "/var/lib/dnsfilter/dnsfilter.db", CleanupInterval: time.Hour, FlushInterval: 5 * time.Second, Retention: storage.DefaultRetention()}
 		if got := filter.Config.Database; got != want || len(filter.Config.Resolvers) != 1 {
 			t.Fatalf("database=%+v resolvers=%v", got, filter.Config.Resolvers)
 		}
@@ -120,5 +122,42 @@ func TestBlocklistConfig(t *testing.T) {
 	}
 	if _, err := NewDNSFilter(file, ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStatisticsConfig(t *testing.T) {
+	base := "listen_addr: 127.0.0.1:0\nresolver_unfiltered: {addr: '127.0.0.1:853'}\n"
+	invalid := []string{
+		"statistics: {hourly: true}",
+		"statistics: {upstream_observations: true}",
+		"statistics: {save_all: true}",
+		"database: {enabled: true, flush_interval: 0s}",
+		"database: {enabled: true, retention: {statistics: 1m}}",
+		"database: {enabled: true, retention: {upstream_observations: 0s}}",
+		"database: {enabled: true, retention: {update_history: -1h}}",
+		"database: {enabled: true, retention: {unrecognized: 1h}}",
+	}
+	file := filepath.Join(t.TempDir(), "config.yml")
+	for _, bad := range invalid {
+		if err := os.WriteFile(file, []byte(base+bad+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewDNSFilter(file, ""); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	good := base + "database: {enabled: true, retention: {upstream_observations: 2h}}\nstatistics: {hourly: true}\n"
+	if err := os.WriteFile(file, []byte(good), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ConfigFromFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Statistics.UpstreamObservations || !cfg.Statistics.Hourly || cfg.Database.Retention.Observations != 2*time.Hour || cfg.Database.Retention.Statistics != 90*24*time.Hour {
+		t.Fatalf("invalid collection defaults: %+v", cfg)
 	}
 }

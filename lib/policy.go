@@ -39,7 +39,7 @@ func (p *DNSFilter) plan(name string) lookupPlan {
 		return plan
 	}
 	plan.public = cfg.FilterAds && (cfg.Blocklists.Mode == "hybrid" || cfg.Blocklists.Mode == "local")
-	plan.decision = snapshot.Match(name, plan.public, time.Now().Unix())
+	plan.decision = snapshot.Match(name, plan.public, p.now().Unix())
 	plan.ads = cfg.FilterAds && cfg.Blocklists.Mode != "local" && plan.decision.Action != "allow"
 	return plan
 }
@@ -104,61 +104,89 @@ func sooner(expiry, next int64) int64 {
 	return expiry
 }
 
-// finish applies local policy to both cached and fresh upstream answers.
-// Local replacements never become shared DNS cache entries.
-func (p *DNSFilter) finish(req, answer *dns.Msg, pl lookupPlan) (*dns.Msg, bool) {
+func (p *DNSFilter) local(req *dns.Msg, d policy.Decision, expiry int64) resolution {
+	msg := p.blocked(req, expiry)
+	if msg.Rcode == dns.RcodeRefused {
+		return refused(req)
+	}
+	return resolution{msg: msg, decision: localDecision(d)}
+}
+
+func refused(req *dns.Msg) resolution {
+	return resolution{msg: new(dns.Msg).SetRcode(req, dns.RcodeRefused), decision: decision{outcome: failure, source: "authentication"}}
+}
+
+// finish checks aliases on hits and fresh answers alike. Replacements never
+// become shared DNS cache entries or fresh upstream observations.
+func (p *DNSFilter) finish(req *dns.Msg, result resolution, pl lookupPlan) (resolution, bool) {
 	if pl.whitelist || pl.snapshot == nil {
-		return answer, true
+		return result, true
 	}
 	expiry := pl.decision.Expires
-	for _, rr := range answer.Answer {
+	var deny policy.Decision
+	for _, rr := range result.msg.Answer {
 		alias, ok := rr.(*dns.CNAME)
 		if !ok || p.Config.whitelisted(alias.Target) {
 			continue
 		}
-		d := pl.snapshot.Match(alias.Target, pl.public, time.Now().Unix())
+		d := pl.snapshot.Match(alias.Target, pl.public, p.now().Unix())
 		expiry = sooner(expiry, d.Expires)
 		if d.Action == "deny" {
-			if signed(answer) {
-				return new(dns.Msg).SetRcode(req, dns.RcodeRefused), false
-			}
-			return p.blocked(req, expiry), false
+			deny.Action = "deny"
+			deny.Custom = deny.Custom || d.Custom
+			deny.Sources = append(deny.Sources, d.Sources...)
 		}
+	}
+	if deny.Action == "deny" {
+		if signed(result.msg) {
+			return refused(req), false
+		}
+		block := p.local(req, deny, expiry)
+		block.cached = result.cached
+		for _, source := range result.decision.matches {
+			block.decision.match(source)
+		}
+		return block, false
 	}
 	if expiry != 0 {
-		if signed(answer) || signed(req) {
-			return new(dns.Msg).SetRcode(req, dns.RcodeRefused), false
+		if signed(result.msg) || signed(req) {
+			return refused(req), false
 		}
-		limitResponseTTL(answer, ttlUntil(expiry))
+		limitResponseTTL(result.msg, ttlUntil(expiry))
 	}
-	return answer, true
+	return result, true
 }
 
 func (p *DNSFilter) lookup(ctx context.Context, r *dns.Msg, logger *slog.Logger, useCache bool) (*dns.Msg, error) {
+	result, err := p.resolve(ctx, r, logger, useCache)
+	return result.msg, err
+}
+
+func (p *DNSFilter) resolve(ctx context.Context, r *dns.Msg, logger *slog.Logger, useCache bool) (resolution, error) {
 	pl := p.plan(r.Question[0].Name)
 	if pl.decision.Action == "deny" {
-		return p.blocked(r, pl.decision.Expires), nil
+		return p.local(r, pl.decision, pl.decision.Expires), nil
 	}
 	if pl.public && pl.snapshot == nil {
-		return nil, errors.New("local policy unavailable")
+		return resolution{}, errors.New("local policy unavailable")
 	}
 	var cacheKey string
 	if useCache && p.Cache != nil {
 		cacheKey = pl.cacheKey(p.Cache.GenerateRequestKey(r))
-		if cached := p.Cache.Get(cacheKey); cached != nil {
+		if cached, d := p.Cache.get(cacheKey); cached != nil {
 			atomic.AddUint64(&p.stats.CacheHits, 1)
 			cached.Id = r.Id
-			result, _ := p.finish(r, cached, pl)
+			result, _ := p.finish(r, resolution{msg: cached, decision: d, cached: true}, pl)
 			return result, nil
 		}
 	}
 	answer, err := p.upstream(ctx, r, logger, pl)
 	if err != nil {
-		return nil, err
+		return resolution{}, err
 	}
 	result, cacheable := p.finish(r, answer, pl)
 	if cacheKey != "" && cacheable {
-		p.Cache.Set(cacheKey, result)
+		p.Cache.set(cacheKey, result.msg, result.decision)
 	}
 	return result, nil
 }

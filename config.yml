@@ -8,6 +8,17 @@ cache_size: 10000          # New: Max number of cached DNS responses
 #   enabled: true
 #   path: /var/lib/dnsfilter/dnsfilter.db
 #   cleanup_interval: 1h
+#   flush_interval: 5s
+#   retention:
+#     update_history: 720h
+#     statistics: 2160h
+#     upstream_observations: 168h
+
+# Optional persistent reporting requires database.enabled. Upstream
+# observations store sensitive blocked hostnames. See docs/statistics.md.
+# statistics:
+#   hourly: false
+#   upstream_observations: false
 
 # Opt-in public lists require SQLite. Preload in upstream mode before
 # switching to hybrid or local. See docs/local-filtering.md.

@@ -22,11 +22,13 @@ import (
 
 // Store holds the gateway's exclusive ownership lock until SQLite closes.
 type Store struct {
-	db       *sql.DB
-	lock     *os.File
-	path     string
-	failures atomic.Uint64
-	status   atomic.Pointer[Metrics]
+	retention  Retention
+	purgeEpoch atomic.Uint64
+	db         *sql.DB
+	lock       *os.File
+	path       string
+	failures   atomic.Uint64
+	status     atomic.Pointer[Metrics]
 }
 
 // Metrics is a point-in-time sample. Reading it never queries SQLite.
@@ -134,11 +136,22 @@ func checkFiles(path string) error {
 
 // Open initializes a fresh store or upgrades an existing one before serving.
 func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenWithRetention(ctx, path, DefaultRetention())
+}
+
+// OpenWithRetention applies the operator's retention windows to reads and cleanup.
+func OpenWithRetention(ctx context.Context, path string, retention Retention) (*Store, error) {
+	if retention == (Retention{}) {
+		retention = DefaultRetention()
+	}
+	if err := retention.Validate(); err != nil {
+		return nil, err
+	}
 	lock, err := acquire(path)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{path: path, lock: lock}
+	s := &Store{path: path, lock: lock, retention: retention}
 	if err = s.initialize(ctx); err != nil {
 		return nil, errors.Join(err, s.Close())
 	}

@@ -1,6 +1,6 @@
 # Local filtering and public lists
 
-v0.3.0 keeps upstream filtering as the default. No lists are bundled or downloaded until you configure one. SQLite schema 2 persists sources, revisions, custom rules and update history. The DNS cache stays in memory. The database contains no client addresses or query history.
+v0.3.0 keeps upstream filtering as the default. No lists are bundled or downloaded until you configure one. SQLite schema 2 persists sources, revisions, custom rules and update history. The DNS cache stays in memory. v0.4.0 adds [optional anonymous statistics and upstream evidence](statistics.md). Named observations default to off.
 
 ## Choose a mode
 
@@ -16,7 +16,7 @@ The primary resolver still follows the family and malware settings. Keep `resolv
 
 ## Preload before enforcement
 
-First install the new binary and retain the old binary and YAML. For upgrades from v0.2.0, [take a backup](../README.md#database-checks-and-recovery). Startup or the first offline operation migrates schema 1 to 2 with a verified snapshot. Downgrading requires the matching old database.
+First install the new binary and retain the old binary and YAML. For upgrades from v0.2.0 or v0.3.0, [take a backup](../README.md#database-checks-and-recovery). Startup or the first offline operation migrates older databases to schema 3 with a verified snapshot. Downgrading requires the matching old database.
 
 Merge these settings into your existing YAML, keeping the resolver definitions, listener and access restrictions. The example opts into one list. For a file-only setup, omit `seed_presets` and set `import_dir` to a directory readable by the service user.
 

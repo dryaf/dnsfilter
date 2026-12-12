@@ -114,6 +114,7 @@ type Rule struct {
 
 // Decision is valid until Expires, or indefinitely when it is zero.
 type Decision struct {
+	Custom  bool     `json:"custom,omitempty"`
 	Action  string   `json:"action"`
 	Expires int64    `json:"expires_unix,omitempty"`
 	Sources []string `json:"sources,omitempty"`
@@ -142,17 +143,13 @@ func (s *Snapshot) Match(name string, public bool, now int64) Decision {
 			return Decision{}
 		}
 	}
-	var sources []string
+	var result Decision
 	for k := (key{name, false}); k.Name != ""; {
-		if r, ok := s.rules[k]; ok && (r.Expires == 0 || r.Expires > now) {
-			return Decision{Action: r.Action, Expires: r.Expires}
+		if r, ok := s.rules[k]; ok && !result.Custom && (r.Expires == 0 || r.Expires > now) {
+			result = Decision{Custom: true, Action: r.Action, Expires: r.Expires, Sources: result.Sources}
 		}
 		if public {
-			for _, id := range s.lists[k] {
-				if !slices.Contains(sources, id) {
-					sources = append(sources, id)
-				}
-			}
+			result.addSources(s.lists[k])
 		}
 		if !k.Suffix {
 			k.Suffix = true
@@ -160,8 +157,16 @@ func (s *Snapshot) Match(name string, public bool, now int64) Decision {
 			_, k.Name, _ = strings.Cut(k.Name, ".")
 		}
 	}
-	if len(sources) > 0 {
-		return Decision{Action: "deny", Sources: sources}
+	if !result.Custom && len(result.Sources) > 0 {
+		result.Action = "deny"
 	}
-	return Decision{}
+	return result
+}
+
+func (d *Decision) addSources(ids []string) {
+	for _, id := range ids {
+		if !slices.Contains(d.Sources, id) {
+			d.Sources = append(d.Sources, id)
+		}
+	}
 }

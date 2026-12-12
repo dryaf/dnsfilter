@@ -15,6 +15,7 @@ import (
 
 // Command arities include the verb.
 var arity = map[string][2]int{
+	"statistics": {1, 1}, "observations": {1, 1}, "purge-observations": {1, 1},
 	"list": {1, 1}, "rules": {1, 1}, "check": {2, 2}, "export": {2, 2}, "add": {4, 4}, "refresh": {2, 3},
 	"enable": {2, 2}, "disable": {2, 2}, "rollback": {2, 2}, "remove": {2, 2},
 	"allow": {3, 4}, "deny": {3, 4}, "revoke": {3, 3},
@@ -28,9 +29,15 @@ func (m *Manager) Execute(ctx context.Context, args []string) (any, error) {
 	cmd := args[0]
 	limits := arity[cmd]
 	if len(args) < limits[0] || len(args) > limits[1] {
-		return nil, errors.New("expected list, rules, check DOMAIN, add ID FORMAT LOCATION, refresh ID [SHA256], export|enable|disable|remove|rollback ID, allow|deny DOMAIN exact|suffix [DURATION] or revoke DOMAIN exact|suffix")
+		return nil, errors.New("expected statistics, observations, purge-observations, list, rules, check DOMAIN, add ID FORMAT LOCATION, refresh ID [SHA256], export|enable|disable|remove|rollback ID, allow|deny DOMAIN exact|suffix [DURATION] or revoke DOMAIN exact|suffix")
 	}
 	switch cmd {
+	case "statistics":
+		return m.store.Hours(ctx, time.Now())
+	case "observations":
+		return m.store.Observations(ctx, time.Now())
+	case "purge-observations":
+		return "purged", m.store.PurgeObservations(ctx)
 	case "list":
 		return m.status(), nil
 	case "rules":
@@ -46,19 +53,23 @@ func (m *Manager) Execute(ctx context.Context, args []string) (any, error) {
 	case "add":
 		return "added (disabled)", m.add(ctx, args[1], args[2], args[3])
 	case "refresh":
-		var approval string
-		if len(args) == 3 {
-			approval = args[2]
-		}
-		if err := m.refresh(ctx, args[1], approval); err != nil {
-			return nil, err
-		}
-		return m.source(args[1])
+		return m.refreshCommand(ctx, args)
 	case "deny", "allow", "revoke":
 		return m.ruleCommand(ctx, args)
 	default:
 		return "updated", m.change(ctx, cmd, args[1])
 	}
+}
+
+func (m *Manager) refreshCommand(ctx context.Context, args []string) (any, error) {
+	var approval string
+	if len(args) == 3 {
+		approval = args[2]
+	}
+	if err := m.refresh(ctx, args[1], approval); err != nil {
+		return nil, err
+	}
+	return m.source(args[1])
 }
 
 func (m *Manager) rules() []Rule {

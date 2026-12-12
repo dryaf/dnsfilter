@@ -1,6 +1,6 @@
 # dnsfilter roadmap for WireGuard gateways
 
-**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. The v0.3.0 local filtering milestone is implemented in this checkout. The v0.4.0 through v0.6.0 milestones remain proposals.
+**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 is tagged locally. The v0.4.0 attribution and statistics milestone is implemented in this checkout. The v0.5.0 and v0.6.0 milestones remain proposals.
 
 The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer in the configured VPN range gets DNS filtering and a private page automatically. An administrator can identify the rule responsible for a block, correct a false positive, update lists and check service health. Existing installations can keep using upstream filtering without a database or web listener.
 
@@ -125,7 +125,7 @@ Deliver a local administration command in this release for listing revisions, re
 
 ### Decide what counts as a block
 
-The current [resolver](../lib/resolver.go) treats NXDOMAIN as filtered, and [the cache](../lib/cache.go) removes OPT records. Separate upstream answer selection from reporting. Preserve established resolution precedence while introducing these reporting rules.
+See the [statistics and privacy guide](statistics.md) for configuration, metrics, admin commands and recovery. The [resolver](../lib/resolver.go) preserves legacy selection precedence for NXDOMAIN. The [reporting decision](../lib/decision.go) is kept with the [cached answer](../lib/cache.go) after removing OPT records. [Schema 3](../internal/storage/migrations/003_statistics.sql) stores optional aggregate counts and upstream evidence.
 
 | Evidence | Display and count | Persistent observation |
 | --- | --- | --- |
@@ -205,7 +205,7 @@ Use [Argon2id password hashes](https://cheatsheetseries.owasp.org/cheatsheets/Pa
 
 ## Proposed configuration for this gateway
 
-The following is an illustrative overlay for the future v0.5.0 schema. Keep the existing resolver definitions. Do not apply it to v0.1.x through v0.3.0. The v0.2.0 and v0.3.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
+The following is an illustrative overlay for the future v0.5.0 schema. Keep the existing resolver definitions. Do not apply it to v0.1.x through v0.4.0. The v0.4.0 configuration supports the statistics and retention sections and excludes the dashboard section. The v0.2.0 and v0.3.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
 
 ```yaml
 listen_addr: 0.0.0.0:53

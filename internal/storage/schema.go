@@ -15,7 +15,7 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 // inspect rejects unrelated databases and incomplete or newer schemas before
 // changing journal mode or starting a migration.

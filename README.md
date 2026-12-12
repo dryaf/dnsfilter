@@ -140,7 +140,7 @@ database:
   cleanup_interval: 1h
 ```
 
-Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 2 stores list revisions, domain memberships, custom rules and update history.** DNS answers stay in memory and requests never wait for SQLite. Client addresses and DNS query history are excluded. Block observations and dashboards are [later milestones](docs/wireguard-dashboard-plan.md).
+Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 3** adds optional anonymous hourly statistics and upstream observations alongside list revisions, memberships, rules and update history. Both collection options default to off. DNS answers stay in memory and requests never wait for SQLite. See [statistics and privacy](docs/statistics.md) before enabling storage of blocked hostnames.
 
 Use a dedicated local directory owned by the service account (mode `0700`) with private files (`0600`). Keep the configuration and executable outside this directory. Each gateway needs its own database. The service holds an exclusive lock on `<path>.lock` while running. Leave the lock file in place after shutdown.
 
@@ -359,18 +359,19 @@ Digest pinning fixes the selected content; signature verification checks its pub
 
 ## Observability
 
-Once deployed, the service exposes an HTTP server on `127.0.0.1:8080` by default:
+The sample configuration exposes `/health` and `/metrics` on `127.0.0.1:8080`. Health reports listener readiness. Use `-checkDNS` for upstream connectivity.
 
-*   **Health Check:** `GET /health` -> `200 OK` after DNS listeners start; this is a liveness check, not an upstream connectivity probe.
-*   **Metrics:** `GET /metrics` -> JSON stats:
-    ```json
-    {
-      "requests_total": 150,
-      "blocked_total": 12,
-      "errors_total": 0,
-      "cache_hits": 45
-    }
-    ```
+The [statistics guide](docs/statistics.md) explains confirmed blocks, inferred blocks, failures and the four legacy metrics. `confirmed_block_percentage` uses admitted requests, including cache hits. Ordinary NXDOMAIN answers count as ordinary lookups. The following example enables anonymous hourly storage with SQLite while leaving named observations off.
+
+```yaml
+database:
+  enabled: true
+statistics:
+  hourly: true
+  upstream_observations: false
+```
+
+Use `-admin statistics` to read hourly totals. Enabling `upstream_observations` records blocked hostnames only for fresh policy EDE responses from filtering resolvers. See [retention, purge and backup handling](docs/statistics.md#read-and-purge).
 
 With SQLite enabled, `/metrics` also includes a `database` object with `schema_version`, `size_bytes`, `wal_bytes`, `free_bytes`, `write_failures`, `maintenance_failures` and `last_maintenance_unix`. File and space measurements are sampled at startup and on each maintenance tick. The last successful maintenance time is zero until the first success. Counters reset on restart.
 

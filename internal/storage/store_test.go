@@ -60,8 +60,8 @@ func TestInitializeAndRestart(t *testing.T) {
 	for i := range 2 {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			s := openStore(t, path)
-			checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "2")
-			checkValue(t, s.db, "PRAGMA user_version", "2")
+			checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "3")
+			checkValue(t, s.db, "PRAGMA user_version", "3")
 			checkValue(t, s.db, "PRAGMA journal_mode", "wal")
 			checkValue(t, s.db, "PRAGMA foreign_keys", "1")
 			checkValue(t, s.db, "PRAGMA busy_timeout", "1000")
@@ -165,7 +165,7 @@ func TestMigrationFailureRollsBack(t *testing.T) {
 	if err := s.migrate(t.Context(), 0, schemaVersion, migrations); err != nil {
 		t.Fatal(err)
 	}
-	checkValue(t, db, "PRAGMA user_version", "2")
+	checkValue(t, db, "PRAGMA user_version", "3")
 }
 
 func TestBackupAndRestore(t *testing.T) {
@@ -241,7 +241,7 @@ func TestDiskFullRollback(t *testing.T) {
 	if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_FULL || s.Metrics().WriteFailures != 1 {
 		t.Fatalf("expected SQLITE_FULL: %v", err)
 	}
-	checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "2")
+	checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "3")
 	execSQL(t, s.db, "PRAGMA max_page_count=500")
 	execSQL(t, s.db, "CREATE TABLE recovered(n)")
 }

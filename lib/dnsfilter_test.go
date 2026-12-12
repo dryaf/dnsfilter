@@ -232,7 +232,7 @@ resolver_anti_ads:
 func TestWhitelistLogging(t *testing.T) {
 	// Capture logs to a buffer
 	var buf bytes.Buffer
-	handler := slog.NewJSONHandler(&buf, nil)
+	handler := slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
 	logger := slog.New(handler)
 
 	mockUnfiltered := &mockDNSClient{Handler: handlerPass}
@@ -254,13 +254,8 @@ resolver_unfiltered:
 		t.Fatalf("ResolveDomain failed: %v", err)
 	}
 
-	// Verify log output
-	logOutput := buf.String()
-	if !strings.Contains(logOutput, "domain is whitelisted") {
-		t.Errorf("Log should contain 'domain is whitelisted', got: %s", logOutput)
-	}
-	if !strings.Contains(logOutput, "\"resolver\":\"super-secure-resolver\"") {
-		t.Errorf("Log should contain resolver name, got: %s", logOutput)
+	if got := buf.String(); strings.Contains(got, "logme.com") || strings.Contains(got, "super-secure-resolver") {
+		t.Fatalf("whitelist leaked identifying information: %q", got)
 	}
 }
 

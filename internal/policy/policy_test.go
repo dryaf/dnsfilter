@@ -347,3 +347,21 @@ func TestWorkerAndManualRefresh(t *testing.T) {
 		t.Fatal("worker did not stop")
 	}
 }
+
+func TestAggregateListMetrics(t *testing.T) {
+	m := testManager(t)
+	writeList(t, m, "a.test\nb.test\n")
+	execute(t, m, "add first domains file:feed")
+	execute(t, m, "refresh first")
+	if got := m.Metrics(); got.Active != 0 || got.Entries != 0 {
+		t.Fatalf("disabled: %+v", got)
+	}
+	execute(t, m, "enable first")
+	writeList(t, m, "malformed\n")
+	if err := m.refresh(t.Context(), "first", ""); err == nil {
+		t.Fatal("malformed feed accepted")
+	}
+	if got := m.Metrics(); got.Active != 1 || got.Entries != 2 || got.Failed != 1 || got.Age < 0 {
+		t.Fatalf("active list did not survive update failure: %+v", got)
+	}
+}

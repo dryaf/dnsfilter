@@ -85,7 +85,7 @@ func (resolver *Resolver) LoadAndValidate(isTest bool) error {
 	if resolver.URL != "" {
 		parsed, err := url.ParseRequestURI(resolver.URL)
 		if err != nil {
-			return fmt.Errorf("invalid URL: %w", err)
+			return errors.New("invalid URL: expected an absolute HTTPS endpoint")
 		}
 		if parsed.Hostname() == "" || (parsed.Scheme != "https" && !(isTest && parsed.Scheme == "http")) {
 			return errors.New("DoH URL must be an absolute HTTPS URL")
@@ -154,13 +154,13 @@ func (resolver *Resolver) exchange(ctx context.Context, m *dns.Msg, logger *slog
 	if resolver.URL != "" {
 		resp, err = resolver.makeHTTPSRequest(ctx, m, logger)
 		if err != nil {
-			logger.Error("doh_exchange failed", "error", err)
+			logger.Debug("DoH exchange failed")
 			return nil, fmt.Errorf("doh exchange failed: %w", err)
 		}
 	} else {
 		resp, _, err = resolver.dnsClient.ExchangeContext(ctx, m, resolver.Addr)
 		if err != nil {
-			logger.Error("dns_exchange failed", "error", err)
+			logger.Debug("DNS exchange failed")
 			return nil, fmt.Errorf("dns exchange failed: %w", err)
 		}
 	}
@@ -194,39 +194,8 @@ func (resolver *Resolver) resolve(ctx context.Context, m *dns.Msg, logger *slog.
 	}
 	normalizeNegativeTTL(resp)
 
-	if resp.Rcode == dns.RcodeNameError {
-		logger.Info("blocked", "reason", "NXDOMAIN")
-		return resp, true, nil
-	}
-	// Filtering resolvers can return NOERROR with an empty answer for TXT,
-	// MX, HTTPS, etc. Their EDE policy signal is independent of the RCODE.
-	if opt := resp.IsEdns0(); opt != nil {
-		for _, option := range opt.Option {
-			if ede, ok := option.(*dns.EDNS0_EDE); ok {
-				switch ede.InfoCode {
-				case dns.ExtendedErrorCodeBlocked, dns.ExtendedErrorCodeCensored,
-					dns.ExtendedErrorCodeFiltered, dns.ExtendedErrorCodeProhibited:
-					logger.Info("blocked", "ede", ede.InfoCode, "reason", ede.ExtraText)
-					return resp, true, nil
-				}
-			}
-		}
-	}
-
-	for _, rr := range resp.Answer {
-		var ip net.IP
-		switch answer := rr.(type) {
-		case *dns.A:
-			ip = answer.A
-		case *dns.AAAA:
-			ip = answer.AAAA
-		}
-		if ip.IsUnspecified() {
-			logger.Info("blocked", "reason", ip.String())
-			return resp, true, nil
-		}
-	}
-	return resp, false, nil
+	// The legacy selection rule is separate from evidence-based accounting.
+	return resp, resp.Rcode == dns.RcodeNameError || policyEDE(resp) != 0 || unspecified(resp), nil
 }
 
 func (resolver *Resolver) makeHTTPSRequest(ctx context.Context, reqMsg *dns.Msg, logger *slog.Logger) (*dns.Msg, error) {
