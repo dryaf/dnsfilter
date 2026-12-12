@@ -9,6 +9,17 @@ cache_size: 10000          # New: Max number of cached DNS responses
 #   path: /var/lib/dnsfilter/dnsfilter.db
 #   cleanup_interval: 1h
 
+# Opt-in public lists require SQLite. Preload in upstream mode before
+# switching to hybrid or local. See docs/local-filtering.md.
+# blocklists:
+#   mode: upstream
+#   seed_presets: [hagezi-normal]
+#   update_interval: 24h
+#   retry_interval: 30m
+#   block_ttl: 60s
+#   bootstrap_dns: 1.1.1.1:53
+#   import_dir: /var/lib/dnsfilter/imports
+
 # Loopback is always allowed. Restrict these networks to your VPN/LAN subnets.
 # If omitted or empty, only loopback clients are accepted.
 allowed_clients:

@@ -15,6 +15,7 @@ import (
 
 	"github.com/kardianos/service"
 
+	"github.com/dryaf/dnsfilter/internal/policy"
 	"github.com/dryaf/dnsfilter/internal/storage"
 	"github.com/dryaf/dnsfilter/lib"
 )
@@ -55,6 +56,8 @@ func runMain(args []string) error {
 	wgFlag := flags.Bool("wg", false, "Set to true to require wg-quick@wg0.service")
 	checkConfig := flags.Bool("checkConfig", false, "Validate configuration without starting listeners; print the listen address as JSON.")
 	checkDNS := flags.String("checkDNS", "", "Check UDP and TCP DNS at this local address and exit.")
+	admin := flags.String("admin", "", "Local policy command: list, export, add, refresh, enable, disable, remove, rollback, check, rules, allow, deny, revoke. Put flags before the command.")
+	offline := flags.Bool("offline", false, "Run -admin with exclusive database ownership while stopped.")
 	checkDB := flags.Bool("checkDatabase", false, "Check database compatibility and free space without migrating.")
 	backup := flags.String("backupDatabase", "", "Back up the stopped service's database to a new absolute path.")
 	restore := flags.String("restoreDatabase", "", "Restore the stopped service's database from an absolute backup path.")
@@ -66,13 +69,19 @@ func runMain(args []string) error {
 		return err
 	}
 	actions := 0
-	for _, selected := range []bool{*checkConfig, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
+	for _, selected := range []bool{*admin != "", *checkConfig, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
 		if selected {
 			actions++
 		}
 	}
 	if actions > 1 {
 		return errors.New("choose only one check, database operation or service control action")
+	}
+	if *admin != "" {
+		return adminCommand(*configFile, *offline, append([]string{*admin}, flags.Args()...))
+	}
+	if *offline {
+		return errors.New("-offline requires -admin")
 	}
 	if *checkDB || *backup != "" || *restore != "" {
 		return databaseCommand(*configFile, *backup, *restore)
@@ -86,8 +95,12 @@ func runMain(args []string) error {
 		return lib.CheckDNS(ctx, *checkDNS)
 	}
 
+	return runService(*configFile, *listenAddr, *svcFlag, *wgFlag)
+}
+
+func runService(configFile, listenAddr, action string, wg bool) error {
 	config := *serviceConfig
-	if *wgFlag {
+	if wg {
 		config.Dependencies = []string{"After=network-online.target", "After=wg-quick@wg0.service", "Requires=wg-quick@wg0.service"}
 	} else {
 		config.Dependencies = []string{"After=network-online.target"}
@@ -96,8 +109,8 @@ func runMain(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	prg := &program{
-		configFile: *configFile,
-		listenAddr: *listenAddr,
+		configFile: configFile,
+		listenAddr: listenAddr,
 		ctx:        ctx,
 	}
 	// Linux service backends normally wait only for a signal. Also wake them
@@ -108,8 +121,8 @@ func runMain(args []string) error {
 		return err
 	}
 
-	if len(*svcFlag) != 0 {
-		err := serviceControl(s, *svcFlag)
+	if len(action) != 0 {
+		err := serviceControl(s, action)
 		if err != nil {
 			return err
 		}
@@ -150,7 +163,7 @@ func databaseCommand(configFile, backup, restore string) error {
 		return errors.New("database is disabled")
 	}
 	path := cfg.Database.Path
-	reserved := []string{path, path + ".lock", path + "-wal", path + "-shm", path + "-journal"}
+	reserved := []string{path, path + ".sock", path + ".lock", path + "-wal", path + "-shm", path + "-journal"}
 	for _, file := range []string{backup, restore} {
 		if file != "" && (!filepath.IsAbs(file) || filepath.Clean(file) != file || slices.Contains(reserved, file)) {
 			return errors.New("choose an absolute backup path distinct from the database")
@@ -220,4 +233,38 @@ func (p *program) Stop(s service.Service) error {
 	case <-time.After(6 * time.Second):
 		return errors.New("timed out stopping DNS filter")
 	}
+}
+
+func adminCommand(file string, offline bool, args []string) (err error) {
+	cfg, err := lib.ConfigFromFile(file)
+	if err != nil {
+		return err
+	}
+	if err = cfg.Validate(); err != nil {
+		return err
+	}
+	if !cfg.Database.Enabled {
+		return errors.New("administration requires database.enabled")
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	var result any
+	if offline {
+		store, openErr := storage.Open(ctx, cfg.Database.Path)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { err = errors.Join(err, store.Close()) }()
+		manager, startErr := policy.New(ctx, store, cfg.Blocklists, false)
+		if startErr != nil {
+			return startErr
+		}
+		result, err = manager.Execute(ctx, args)
+	} else {
+		result, err = policy.Call(ctx, cfg.Database.Path, args)
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(result)
 }

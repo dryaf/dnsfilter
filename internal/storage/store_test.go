@@ -60,8 +60,8 @@ func TestInitializeAndRestart(t *testing.T) {
 	for i := range 2 {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			s := openStore(t, path)
-			checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "1")
-			checkValue(t, s.db, "PRAGMA user_version", "1")
+			checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "2")
+			checkValue(t, s.db, "PRAGMA user_version", "2")
 			checkValue(t, s.db, "PRAGMA journal_mode", "wal")
 			checkValue(t, s.db, "PRAGMA foreign_keys", "1")
 			checkValue(t, s.db, "PRAGMA busy_timeout", "1000")
@@ -79,7 +79,7 @@ func TestInitializeAndRestart(t *testing.T) {
 				}
 			}
 			m := s.Metrics()
-			if m.FreeBytes == 0 || m.SchemaVersion != 1 || m.SizeBytes == 0 {
+			if m.FreeBytes == 0 || m.SchemaVersion != schemaVersion || m.SizeBytes == 0 {
 				t.Fatalf("metrics: %+v", m)
 			}
 			s.db.SetMaxIdleConns(0)
@@ -165,7 +165,7 @@ func TestMigrationFailureRollsBack(t *testing.T) {
 	if err := s.migrate(t.Context(), 0, schemaVersion, migrations); err != nil {
 		t.Fatal(err)
 	}
-	checkValue(t, db, "PRAGMA user_version", "1")
+	checkValue(t, db, "PRAGMA user_version", "2")
 }
 
 func TestBackupAndRestore(t *testing.T) {
@@ -241,7 +241,7 @@ func TestDiskFullRollback(t *testing.T) {
 	if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_FULL || s.Metrics().WriteFailures != 1 {
 		t.Fatalf("expected SQLITE_FULL: %v", err)
 	}
-	checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "1")
+	checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", "2")
 	execSQL(t, s.db, "PRAGMA max_page_count=500")
 	execSQL(t, s.db, "CREATE TABLE recovered(n)")
 }
@@ -280,13 +280,31 @@ func TestUpgradePreservesVerifiedPreviousVersion(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint("failed=", fail), func(t *testing.T) {
 			path := testPath(t)
-			s := openStore(t, path)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			db, err := connect(path, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			s := &Store{path: path, db: db}
+			first, err := migrations.ReadFile("migrations/001_schema.sql")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.upgrade(t.Context(), 1, fstest.MapFS{"migrations/001_schema.sql": {Data: first}}); err != nil {
+				t.Fatal(err)
+			}
 			script := "CREATE TABLE example(x INTEGER);"
 			if fail {
 				script += "INSERT INTO missing VALUES(1);"
 			}
 			files := fstest.MapFS{"migrations/001_schema.sql": {}, "migrations/002_example.sql": {Data: []byte(script)}}
-			err := s.upgrade(t.Context(), 2, files)
+			err = s.upgrade(t.Context(), 2, files)
 			if (err != nil) != fail {
 				t.Fatalf("upgrade: %v", err)
 			}

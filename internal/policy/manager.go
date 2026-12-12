@@ -1,0 +1,357 @@
+package policy
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+
+	"github.com/dryaf/dnsfilter/internal/storage"
+)
+
+// Source exposes revision metadata without publishing download locations.
+type Source struct {
+	Name                     string `json:"name"`
+	Format                   string `json:"format"`
+	Enabled                  bool   `json:"enabled"`
+	Active                   int64  `json:"revision"`
+	Previous                 int64  `json:"previous"`
+	Entries                  int    `json:"entries"`
+	Checksum                 string `json:"sha256"`
+	Success                  int64  `json:"last_success"`
+	Next                     int64  `json:"next_check"`
+	Failures                 int    `json:"failures"`
+	LastError                string `json:"last_error,omitempty"`
+	Stale                    bool   `json:"stale"`
+	id, generation           int64
+	location, etag, modified string
+}
+
+// Manager serializes changes to persistent policy. DNS readers only load current.
+type Manager struct {
+	store        *storage.Store
+	config       Config
+	client       *http.Client
+	mu           sync.Mutex
+	current      atomic.Pointer[Snapshot]
+	sources      []Source
+	jobs         singleflight.Group
+	requireLists bool
+}
+
+var generation atomic.Uint64
+
+// New loads committed state without waiting for any network call. Presets
+// remain seeded even when an operator subsequently removes the source.
+func New(ctx context.Context, store *storage.Store, c Config, requireLists bool) (*Manager, error) {
+	m := &Manager{store: store, config: c, client: newClient(c.Bootstrap), requireLists: requireLists}
+	err := m.commit(ctx, all, func(tx *sql.Tx) error {
+		for _, preset := range c.SeedPresets {
+			res, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO seeded_presets VALUES (?)", preset)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 1 {
+				if _, err = tx.ExecContext(ctx, "INSERT INTO blocklists(name,location,format) VALUES (?,?,'wildcard')", preset, presetURL); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// Snapshot returns the current immutable policy.
+func (m *Manager) Snapshot() *Snapshot {
+	if m == nil {
+		return nil
+	}
+	return m.current.Load()
+}
+
+type rebuild int
+
+const (
+	metadata rebuild = iota
+	rulesOnly
+	all
+)
+
+func (m *Manager) commit(ctx context.Context, kind rebuild, apply func(*sql.Tx) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var sources []Source
+	var next *Snapshot
+	err := m.store.Write(ctx, func(tx *sql.Tx) error {
+		if err := apply(tx); err != nil {
+			return err
+		}
+		var err error
+		sources, err = loadSources(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if m.requireLists {
+			ready := false
+			for _, s := range sources {
+				if s.Enabled {
+					if s.Active == 0 || s.Entries == 0 {
+						return fmt.Errorf("source %s requires a validated revision", s.Name)
+					}
+					ready = true
+				}
+			}
+			if !ready {
+				return errors.New("no active blocklists: preload and enable a source in upstream mode first")
+			}
+		}
+		if kind == metadata {
+			return nil
+		}
+		next = &Snapshot{Generation: generation.Add(1)}
+		if err = next.loadRules(ctx, tx); err != nil {
+			return err
+		}
+		if kind == rulesOnly {
+			next.lists = m.Snapshot().lists
+			return nil
+		}
+		return next.loadLists(ctx, tx, sources)
+	})
+	if err != nil {
+		return err
+	}
+	m.sources = sources
+	if next != nil {
+		m.current.Store(next)
+	}
+	return nil
+}
+
+func loadSources(ctx context.Context, tx *sql.Tx) ([]Source, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.name,b.location,b.format,b.enabled,b.generation,
+ coalesce(b.active,0),coalesce(b.previous,0),b.last_success,b.next_check,b.failures,b.last_error,
+ coalesce(r.entries,0),coalesce(r.checksum,''),coalesce(r.etag,''),coalesce(r.modified,'')
+ FROM blocklists b LEFT JOIN revisions r ON r.id=b.active AND r.list_id=b.id ORDER BY b.name`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	sources := []Source{}
+	for rows.Next() {
+		var s Source
+		if err = rows.Scan(&s.id, &s.Name, &s.location, &s.Format, &s.Enabled, &s.generation, &s.Active, &s.Previous, &s.Success, &s.Next, &s.Failures, &s.LastError, &s.Entries, &s.Checksum, &s.etag, &s.modified); err != nil {
+			return nil, err
+		}
+		sources = append(sources, s)
+	}
+	return sources, rows.Err()
+}
+
+func (s *Snapshot) loadLists(ctx context.Context, tx *sql.Tx, sources []Source) error {
+	s.lists = map[key][]string{}
+	for _, src := range sources {
+		if !src.Enabled || src.Active == 0 {
+			continue
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT d.name FROM domain_sources ds JOIN domains d ON d.id=ds.domain WHERE ds.revision=?`, src.Active)
+		if err != nil {
+			return err
+		}
+		n := 0
+		for rows.Next() {
+			var name string
+			if err = rows.Scan(&name); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			k := key{name, src.Format == "wildcard"}
+			s.lists[k] = append(s.lists[k], src.Name)
+			n++
+		}
+		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		if n != src.Entries {
+			return fmt.Errorf("membership count mismatch for %s", src.Name)
+		}
+	}
+	return nil
+}
+
+func (s *Snapshot) loadRules(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT d.name,r.scope,r.action,r.expires FROM custom_rules r JOIN domains d ON r.domain=d.id WHERE expires=0 OR expires>unixepoch()`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	s.rules = map[key]Rule{}
+	for rows.Next() {
+		var r Rule
+		if err = rows.Scan(&r.Domain, &r.Scope, &r.Action, &r.Expires); err != nil {
+			return err
+		}
+		s.rules[key{r.Domain, r.Scope == "suffix"}] = r
+	}
+	return rows.Err()
+}
+
+func (m *Manager) status() []Source {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := append([]Source{}, m.sources...)
+	for i := range out {
+		out[i].Stale = out[i].Success == 0 || time.Since(time.Unix(out[i].Success, 0)) > m.config.UpdateInterval*2
+	}
+	return out
+}
+
+func (m *Manager) source(name string) (Source, error) {
+	for _, s := range m.status() {
+		if s.Name == name {
+			return s, nil
+		}
+	}
+	return Source{}, errors.New("source not found")
+}
+
+// This check runs under mu after download and before changing any revision.
+func (m *Manager) checkCurrent(s Source) error {
+	for _, curr := range m.sources {
+		if curr.id == s.id && curr.generation == s.generation {
+			return nil
+		}
+	}
+	return errors.New("source changed during refresh")
+}
+
+func (m *Manager) editRule(ctx context.Context, r Rule) error {
+	domain, err := Canonical(r.Domain)
+	if err != nil {
+		return err
+	}
+	if r.Scope != "exact" && r.Scope != "suffix" {
+		return errors.New("expected exact or suffix")
+	}
+	return m.commit(ctx, rulesOnly, func(tx *sql.Tx) error {
+		if r.Action == "revoke" {
+			_, err := tx.ExecContext(ctx, "DELETE FROM custom_rules WHERE domain=(SELECT id FROM domains WHERE name=?) AND scope=?", domain, r.Scope)
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO domains(name) VALUES(?)", domain); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO custom_rules(domain,scope,action,expires) VALUES((SELECT id FROM domains WHERE name=?),?,?,?)
+  ON CONFLICT(domain,scope) DO UPDATE SET action=excluded.action, expires=excluded.expires
+  WHERE action=excluded.action OR (expires>0 AND expires<=unixepoch())`, domain, r.Scope, r.Action, r.Expires)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return errors.New("conflicting rule: revoke it first")
+		}
+		return nil
+	})
+}
+
+func (m *Manager) add(ctx context.Context, name, format, location string) error {
+	if name == "" || len(name) > 64 || name == Preset || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789-_") != "" {
+		return errors.New("use a unique lowercase source ID with letters, digits, - or _")
+	}
+	if err := m.config.validateSource(location, format); err != nil {
+		return err
+	}
+	return m.commit(ctx, metadata, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO blocklists(name,format,location,enabled) VALUES(?,?,?,0)`, name, format, location)
+		return err
+	})
+}
+
+func (m *Manager) change(ctx context.Context, action, name string) error {
+	return m.commit(ctx, all, func(tx *sql.Tx) error {
+		var query string
+		switch action {
+		case "remove":
+			query = "DELETE FROM blocklists WHERE name=?"
+		case "enable":
+			query = "UPDATE blocklists SET enabled=1,generation=generation+1 WHERE name=? AND active IS NOT NULL"
+		case "disable":
+			query = "UPDATE blocklists SET enabled=0,generation=generation+1 WHERE name=?"
+		case "rollback":
+			query = "UPDATE blocklists SET active=previous,previous=active,generation=generation+1,next_check=? WHERE name=? AND previous IS NOT NULL"
+		default:
+			return errors.New("unknown source action")
+		}
+		args := []any{name}
+		if action == "rollback" {
+			args = []any{time.Now().Add(m.config.UpdateInterval).Unix(), name}
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return errors.New("source or required revision missing")
+		}
+		return nil
+	})
+}
+
+func (m *Manager) cleanup(ctx context.Context) error {
+	return m.store.Write(ctx, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			"DELETE FROM update_history WHERE id IN (SELECT id FROM update_history WHERE checked<unixepoch()-2592000 LIMIT 2000)",
+			"DELETE FROM custom_rules WHERE (domain,scope) IN (SELECT domain,scope FROM custom_rules WHERE expires>0 AND expires<=unixepoch() LIMIT 2000)",
+			"DELETE FROM domains WHERE id IN (SELECT id FROM domains WHERE NOT EXISTS (SELECT 1 FROM domain_sources WHERE domain=domains.id) AND NOT EXISTS (SELECT 1 FROM custom_rules WHERE domain=domains.id) LIMIT 10000)",
+		} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (m *Manager) export(ctx context.Context, name string) (any, error) {
+	source, err := m.source(name)
+	if err != nil {
+		return nil, err
+	}
+	if source.Active == 0 {
+		return nil, errors.New("source has no revision")
+	}
+	names := make([]string, 0, source.Entries)
+	err = m.store.Write(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "SELECT d.name FROM domain_sources ds JOIN domains d ON d.id=ds.domain WHERE ds.revision=? ORDER BY d.name", source.Active)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var domain string
+			if err := rows.Scan(&domain); err != nil {
+				return err
+			}
+			names = append(names, domain)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(names) != source.Entries {
+		return nil, errors.New("revision changed during export")
+	}
+	return map[string]any{"revision": source.Active, "format": source.Format, "domains": names}, nil
+}

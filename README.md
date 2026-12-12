@@ -7,6 +7,7 @@ It runs as a system service or a rootless Podman container on Linux servers, pro
 ## Features
 
 *   **Category Blocking:** Toggleable filters for Malware, Adult Content, and Advertisements.
+*   **[Local filtering](docs/local-filtering.md)** with opt-in HaGeZi, file and HTTPS lists, automatic refresh and custom rules.
 *   **Split-Horizon Resolution:** Routes traffic to different upstream resolvers based on the type of content being filtered.
 *   **Protocol Support:**
     *   **Downstream:** Listens on both **UDP** and **TCP** (RFC compliant).
@@ -99,7 +100,7 @@ resolver_anti_ads:
 
 Loopback clients are always allowed. Omitting `allowed_clients`, or setting it to an empty list, permits only loopback. This restriction applies to UDP and TCP independently of the host firewall. The supplied configuration allows private IPv4 and IPv6 ULA networks; use narrower CIDRs for your deployment. Metrics bind to loopback by default.
 
-Startup rejects missing required resolvers, null resolver entries, invalid addresses or client networks, negative timeouts/cache sizes, and non-HTTPS DoH URLs. The selected primary resolver is `resolver_anti_porn` when `filter_porn` is enabled, otherwise `resolver_anti_malware` when `filter_malware` is enabled, otherwise `resolver_unfiltered`. Ads filtering additionally requires `resolver_anti_ads`; any whitelist requires `resolver_unfiltered`.
+Startup rejects missing required resolvers, null resolver entries, invalid addresses or client networks, negative timeouts/cache sizes, and non-HTTPS DoH URLs. The selected primary resolver is `resolver_anti_porn` when `filter_porn` is enabled, otherwise `resolver_anti_malware` when `filter_malware` is enabled, otherwise `resolver_unfiltered`. With ads filtering enabled, upstream and hybrid modes require `resolver_anti_ads`. Local mode can omit it. Any whitelist requires `resolver_unfiltered`.
 
 Filtering recognizes NXDOMAIN, unspecified IP addresses, and policy-related Extended DNS Errors, including AdGuard's `Filtered` response for TXT/MX/HTTPS records. Failed filter checks produce SERVFAIL instead of allowing or caching an unchecked positive answer. Confirmed blocks take precedence over another upstream's failure. Whitelist matching is case-insensitive and uses only the unfiltered resolver; an outage does not remove the exception.
 
@@ -139,11 +140,23 @@ database:
   cleanup_interval: 1h
 ```
 
-Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 1 stores only the migration version and UTC application time.** DNS answers stay in memory and requests never wait for SQLite. Public lists, block history and client dashboards are [later milestones](docs/wireguard-dashboard-plan.md).
+Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 2 stores list revisions, domain memberships, custom rules and update history.** DNS answers stay in memory and requests never wait for SQLite. Client addresses and DNS query history are excluded. Block observations and dashboards are [later milestones](docs/wireguard-dashboard-plan.md).
 
 Use a dedicated local directory owned by the service account (mode `0700`) with private files (`0600`). Keep the configuration and executable outside this directory. Each gateway needs its own database. The service holds an exclusive lock on `<path>.lock` while running. Leave the lock file in place after shutdown.
 
 Startup checks integrity, schema history and available space before serving. It applies embedded migrations in a transaction and saves a verified `.before-v<version>-<timestamp>` snapshot before upgrading an existing schema. Incompatible, corrupt, busy or unwritable required state can prevent startup. Each connection enables foreign keys and waits up to one second for a SQLite lock. The service serializes writes and periodically checkpoints the write-ahead log (WAL). A maintenance failure is logged and retried on the next interval. Cache cleanup and database maintenance stop with the service.
+
+### Local filtering and public lists
+
+Start with `blocklists.mode: upstream` and storage enabled. To opt in to HaGeZi Multi Normal, merge this section into the existing configuration.
+
+```yaml
+blocklists:
+  mode: upstream
+  seed_presets: [hagezi-normal]
+```
+
+Check the first import with `sudo -u dnsfilter /usr/local/bin/dns_filter -configFile /etc/dnsfilter.yml -admin list`. Once the revision is ready, switch to `hybrid` for local checks followed by both resolvers on misses, or `local` for primary-only misses. Keep `filter_ads: true` to apply public lists. See the [operator guide](docs/local-filtering.md) for rule precedence, file imports, refresh controls, offline use and rollback.
 
 ### Database checks and recovery
 
@@ -363,6 +376,7 @@ With SQLite enabled, `/metrics` also includes a `database` object with `schema_v
 
 ## Project Structure
 
+*   `internal/policy/`: Rule matching, list updates, atomic publication and local administration.
 *   `internal/storage/`: SQLite lifecycle, migrations, recovery and metrics.
 *   `lib/`: Core logic (Filtering, Caching, DoH client, Metrics).
 *   `service/`: Service wrapper (kardianos/service) and CLI entry point.

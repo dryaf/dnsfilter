@@ -89,3 +89,36 @@ func TestDatabaseDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestBlocklistConfig(t *testing.T) {
+	base := "listen_addr: 127.0.0.1:0\nresolver_unfiltered: {addr: '127.0.0.1:53'}\n"
+	db := "database: {enabled: true}\n"
+	for name, extra := range map[string]string{
+		"missing storage":      "blocklists: {mode: local}",
+		"missing ads resolver": db + "filter_ads: true\nblocklists: {mode: hybrid}",
+		"wrong mode":           db + "blocklists: {mode: invalid}",
+		"unknown key":          db + "blocklists: {source: invalid}",
+		"unknown preset":       db + "blocklists: {seed_presets: [bogus]}",
+		"negative TTL":         db + "blocklists: {block_ttl: -1s}",
+		"invalid import":       db + "blocklists: {import_dir: ../imports}",
+		"bad bootstrap":        db + "blocklists: {bootstrap_dns: dns.test:53}",
+		"bad interval":         db + "blocklists: {retry_interval: 0s}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yml")
+			if err := os.WriteFile(file, []byte(base+extra+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewDNSFilter(file, ""); err == nil {
+				t.Fatal("accepted invalid config")
+			}
+		})
+	}
+	file := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(file, []byte(base+db+"filter_ads: true\nblocklists: {mode: local}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDNSFilter(file, ""); err != nil {
+		t.Fatal(err)
+	}
+}

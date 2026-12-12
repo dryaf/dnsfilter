@@ -1,6 +1,6 @@
 # dnsfilter roadmap for WireGuard gateways
 
-**Status** — v0.1.1 includes the DNS and rollback fixes described below. The v0.2.0 storage milestone is implemented in this checkout. The v0.3.0 through v0.6.0 milestones remain proposals.
+**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. The v0.3.0 local filtering milestone is implemented in this checkout. The v0.4.0 through v0.6.0 milestones remain proposals.
 
 The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer in the configured VPN range gets DNS filtering and a private page automatically. An administrator can identify the rule responsible for a block, correct a false positive, update lists and check service health. Existing installations can keep using upstream filtering without a database or web listener.
 
@@ -77,6 +77,8 @@ Use UTC timestamps and index expiry columns and list membership lookups. Add eac
 **Release check** — Exercise fresh install, repeated startup, previous-version upgrade, interrupted migration, incompatible schema, read-only directory, disk exhaustion, backup restore and container replacement. With storage disabled, confirm that no directory or database is created. A startup failure with required state must be explicit. A runtime write failure must leave the last committed policy serving DNS.
 
 ## v0.3.0 — Local filtering and public lists
+
+See the [operator guide](local-filtering.md) for supported settings, commands, limits and recovery. [Schema 2](../internal/storage/migrations/002_policy.sql) adds list revisions, domain membership, custom rules and update history. The [policy package](../internal/policy) owns updates and publishes immutable snapshots for [DNS lookups](../lib/policy.go).
 
 ### Modes and rule semantics
 
@@ -203,7 +205,7 @@ Use [Argon2id password hashes](https://cheatsheetseries.owasp.org/cheatsheets/Pa
 
 ## Proposed configuration for this gateway
 
-The following is an illustrative overlay for the future v0.5.0 schema. Keep the existing resolver definitions. Do not apply it to v0.1.x or v0.2.0. The v0.2.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
+The following is an illustrative overlay for the future v0.5.0 schema. Keep the existing resolver definitions. Do not apply it to v0.1.x through v0.3.0. The v0.2.0 and v0.3.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
 
 ```yaml
 listen_addr: 0.0.0.0:53

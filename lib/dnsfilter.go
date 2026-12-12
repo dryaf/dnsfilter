@@ -25,6 +25,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/dryaf/dnsfilter/internal/policy"
 	"github.com/dryaf/dnsfilter/internal/storage"
 )
 
@@ -37,9 +38,10 @@ type Proxy interface {
 var _ Proxy = (*DNSFilter)(nil)
 
 type DNSFilter struct {
-	Config *Config
-	Cache  *DNSCache
-	stats  *Stats
+	Config  *Config
+	Cache   *DNSCache
+	stats   *Stats
+	manager atomic.Pointer[policy.Manager]
 }
 
 type Stats struct {
@@ -229,7 +231,35 @@ type dnsListener struct {
 	started, done chan struct{}
 }
 
+func (p *DNSFilter) openPolicy(ctx context.Context, store *storage.Store) (*policy.Manager, *net.UnixListener, error) {
+	settings := p.Config.Blocklists.WithDefaults()
+	if err := settings.Validate(true); err != nil {
+		return nil, nil, err
+	}
+	manager, err := policy.New(ctx, store, settings, p.Config.FilterAds && settings.Mode != "upstream")
+	if err != nil {
+		return nil, nil, fmt.Errorf("load policy: %w", err)
+	}
+	admin, err := policy.Listen(p.Config.Database.Path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("admin socket: %w", err)
+	}
+	return manager, admin, nil
+}
+
 func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.PacketConn, metricsListener net.Listener, store *storage.Store) error {
+	var admin *net.UnixListener
+	var manager *policy.Manager
+	if store != nil {
+		var err error
+		manager, admin, err = p.openPolicy(parent, store)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = admin.Close() }()
+		p.manager.Store(manager)
+		defer p.manager.Store(nil)
+	}
 	var metricsServer *http.Server
 	if metricsListener != nil {
 		metricsServer = &http.Server{
@@ -248,6 +278,8 @@ func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.Pack
 		})
 	}
 	if store != nil {
+		g.Go(func() error { return manager.Serve(ctx, admin) })
+		g.Go(func() error { manager.Run(ctx, p.Config.Database.CleanupInterval); return nil })
 		g.Go(func() error {
 			store.Maintain(ctx, p.Config.Database.CleanupInterval)
 			return nil
@@ -369,19 +401,7 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 		"type", dns.TypeToString[q.Qtype],
 	)
 
-	// Check Cache
-	cacheKey := p.Cache.GenerateRequestKey(r)
-	if cachedMsg := p.Cache.Get(cacheKey); cachedMsg != nil {
-		reqLogger.Debug("cache hit")
-		atomic.AddUint64(&p.stats.CacheHits, 1)
-		cachedMsg.Id = r.Id // Restore ID to match request
-		if err := writeDNSResponse(w, r, cachedMsg); err != nil {
-			reqLogger.Error("write_msg failed", "error", err)
-		}
-		return
-	}
-
-	resolvedMsg, err := p.resolveQuery(ctx, r, reqLogger)
+	resolvedMsg, err := p.lookup(ctx, r, reqLogger, true)
 	if err != nil {
 		atomic.AddUint64(&p.stats.ErrorsTotal, 1)
 		reqLogger.Error("resolve_domain failed", "error", err)
@@ -390,9 +410,6 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 		_ = writeDNSResponse(w, r, dnsErr)
 		return
 	}
-
-	// The cache validates positive and SOA-backed negative responses.
-	p.Cache.Set(cacheKey, resolvedMsg)
 
 	if err := writeDNSResponse(w, r, resolvedMsg); err != nil {
 		reqLogger.Error("write_msg failed", "error", err)
@@ -455,20 +472,27 @@ func (p *DNSFilter) ResolveDomain(ctx context.Context, domain string, originalMs
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(domain), dns.TypeA)
 	m.Id = originalMsgID
-	return p.resolveQuery(ctx, m, logger)
+	return p.lookup(ctx, m, logger, false)
 }
 
-// resolveQuery preserves the client's question and flags throughout resolution.
-func (p *DNSFilter) resolveQuery(ctx context.Context, request *dns.Msg, logger *slog.Logger) (*dns.Msg, error) {
+func (p *DNSFilter) upstream(ctx context.Context, request *dns.Msg, logger *slog.Logger, pl lookupPlan) (*dns.Msg, error) {
 	m := request.Copy()
-
-	if whitelistedMsg, matched, err := p.checkWhitelist(ctx, m.Question[0].Name, m, logger); matched {
-		return whitelistedMsg, err
+	if pl.whitelist {
+		resolver := p.Config.Resolvers["resolver_unfiltered"]
+		if resolver == nil {
+			return nil, errors.New("resolver_unfiltered not found for whitelisted domain")
+		}
+		logger.Info("domain is whitelisted", "resolver", resolver.Name)
+		result := resolveSafely(ctx, resolver, m, logger)
+		if result.err != nil {
+			return nil, fmt.Errorf("failed to resolve whitelisted domain: %w", result.err)
+		}
+		return result.msg, nil
 	}
 	// Ask filtering upstreams for EDE even for legacy clients. The downstream
 	// writer removes OPT when the client did not request EDNS. Signed queries
 	// cannot be altered without invalidating their authentication.
-	if (p.Config.FilterAds || p.Config.FilterMalware || p.Config.FilterPorn) && m.IsEdns0() == nil && m.IsTsig() == nil {
+	if (pl.ads || p.Config.FilterMalware || p.Config.FilterPorn) && m.IsEdns0() == nil && !signed(m) {
 		m.SetEdns0(maxUDPPayloadSize, false)
 	}
 
@@ -477,28 +501,7 @@ func (p *DNSFilter) resolveQuery(ctx context.Context, request *dns.Msg, logger *
 		return nil, err
 	}
 
-	return p.resolveConcurrently(ctx, m, firstResolver, logger)
-}
-
-func (p *DNSFilter) checkWhitelist(ctx context.Context, domain string, m *dns.Msg, logger *slog.Logger) (*dns.Msg, bool, error) {
-	domain = dns.CanonicalName(domain)
-	for _, whitelistedDomain := range p.Config.Whitelist {
-		if domain == dns.CanonicalName(whitelistedDomain) {
-			unfilteredResolver := p.Config.Resolvers["resolver_unfiltered"]
-			if unfilteredResolver == nil {
-				return nil, true, errors.New("resolver_unfiltered not found for whitelisted domain")
-			}
-
-			logger.Info("domain is whitelisted", "resolver", unfilteredResolver.Name)
-
-			result := resolveSafely(ctx, unfilteredResolver, m, logger)
-			if result.err != nil {
-				return nil, true, fmt.Errorf("failed to resolve whitelisted domain: %w", result.err)
-			}
-			return result.msg, true, nil
-		}
-	}
-	return nil, false, nil
+	return p.resolveConcurrently(ctx, m, firstResolver, logger, pl.ads)
 }
 
 func (p *DNSFilter) getPrimaryResolver() (*Resolver, error) {
@@ -553,9 +556,9 @@ func resolveSafely(ctx context.Context, resolver *Resolver, m *dns.Msg, logger *
 	return result
 }
 
-func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary *Resolver, logger *slog.Logger) (*dns.Msg, error) {
+func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary *Resolver, logger *slog.Logger, withAds bool) (*dns.Msg, error) {
 	resolvers := []*Resolver{primary}
-	if p.Config.FilterAds {
+	if withAds {
 		ads := p.Config.Resolvers["resolver_anti_ads"]
 		if ads == nil {
 			return nil, errors.New("resolver_anti_ads not found")
@@ -592,7 +595,7 @@ func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary
 	primaryMsg := results[0].msg
 	// Preserve negative/error RCODEs from the primary. An ads resolver's error
 	// response, however, must never authorize a successful primary response.
-	if primaryMsg.Rcode == dns.RcodeSuccess && p.Config.FilterAds {
+	if primaryMsg.Rcode == dns.RcodeSuccess && withAds {
 		adsMsg := results[1].msg
 		if adsMsg.Rcode != dns.RcodeSuccess || adsMsg.Truncated {
 			return nil, fmt.Errorf("ads filter did not complete: rcode=%s truncated=%t", dns.RcodeToString[adsMsg.Rcode], adsMsg.Truncated)
@@ -631,6 +634,7 @@ func (c DatabaseConfig) validate() error {
 
 // Config contains the DNS service settings and named upstream resolvers.
 type Config struct {
+	Blocklists     policy.Config  `yaml:"blocklists"`
 	Database       DatabaseConfig `yaml:"database"`
 	ListenAddr     string         `yaml:"listen_addr"`
 	MetricsAddr    string         `yaml:"metrics_addr"`
@@ -654,7 +658,7 @@ func ConfigFromFile(path string) (*Config, error) {
 		return nil, fmt.Errorf("error reading config file: %w", err)
 	}
 
-	c := &Config{Database: DatabaseConfig{
+	c := &Config{Blocklists: policy.Defaults(), Database: DatabaseConfig{
 		Path:            "/var/lib/dnsfilter/dnsfilter.db",
 		CleanupInterval: time.Hour,
 	}}
@@ -672,6 +676,10 @@ func ConfigFromFile(path string) (*Config, error) {
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("config is required")
+	}
+	c.Blocklists = c.Blocklists.WithDefaults()
+	if err := c.Blocklists.Validate(c.Database.Enabled); err != nil {
+		return err
 	}
 	if err := c.Database.validate(); err != nil {
 		return err
@@ -721,7 +729,7 @@ func (c *Config) validateResolvers() error {
 		primary = "resolver_anti_malware"
 	}
 	required := []string{primary}
-	if c.FilterAds {
+	if c.FilterAds && c.Blocklists.Mode != "local" {
 		required = append(required, "resolver_anti_ads")
 	}
 	if len(c.Whitelist) != 0 {

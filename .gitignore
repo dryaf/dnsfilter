@@ -45,3 +45,4 @@ __pycache__/
 *.db.lock
 *.db.previous-*
 *.db.before-v*
+*.db.sock

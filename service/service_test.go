@@ -296,3 +296,32 @@ func TestDatabaseCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOfflinePolicyCLI(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "config.yml")
+	path := filepath.Join(dir, "state", "dns.db")
+	cfg := "listen_addr: 127.0.0.1:0\nresolver_unfiltered: {addr: '127.0.0.1:53'}\ndatabase: {enabled: true, path: " + path + "}\nblocklists: {import_dir: " + dir + "}\n"
+	if err := os.WriteFile(file, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "feed"), []byte("example.test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) error {
+		return runMain(append([]string{"-configFile", file, "-offline", "-admin"}, args...))
+	}
+	for _, cmd := range [][]string{{"add", "test", "domains", "file:feed"}, {"refresh", "test"}, {"enable", "test"}, {"check", "example.test"}, {"list"}, {"deny", "b.test", "suffix", "1h"}, {"rules"}, {"revoke", "b.test", "suffix"}} {
+		if err := run(cmd...); err != nil {
+			t.Fatalf("%v: %v", cmd, err)
+		}
+	}
+	db, err := storage.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if err = run("list"); err == nil {
+		t.Fatal("offline access during live operation")
+	}
+}
