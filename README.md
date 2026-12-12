@@ -6,7 +6,7 @@ It runs as a system service or a rootless Podman container on Linux servers, pro
 
 ## WireGuard quickstart
 
-On a Debian or Ubuntu controller with Go 1.27.3 or later and verified SSH access to your existing wg0 gateway, run
+On a Debian or Ubuntu controller with Go 1.27.5 or later and verified SSH access to your existing wg0 gateway, run
 
 ```bash
 sudo apt install make
@@ -44,7 +44,7 @@ Replace the example target with your SSH account and gateway. Review the propose
 ## Prerequisites
 
 ### Local Development
-*   **Go:** Version 1.27.3 or higher, including the `crypto/x509` security fix for GO-2026-6809. The version requirement in `go.mod` also applies to deployment builds.
+*   **Go:** Version 1.27.5 or higher, including the `crypto/x509` security fix for GO-2026-6809. The version requirement in `go.mod` also applies to deployment builds.
 *   **Make:** For build automation.
 *   **Development tools:** `make deps` installs the versions pinned in the Makefile: golangci-lint v2.15.0, lefthook v2.2.2 and govulncheck v1.9.0. The linter configuration uses the v2 schema.
 

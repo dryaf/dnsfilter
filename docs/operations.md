@@ -12,7 +12,7 @@ go version
 ssh -p 22 operator@gateway
 ```
 
-Use Go 1.27.3 or later and Python 3.9 or later. Verify the SSH host key through a trusted channel and check key-based login. On the gateway, verify `sudo -n true` for the deployment account or use an authorized root login. Check `ip address show wg0` and `systemctl status wg-quick@wg0`. Keep an SSH session open during changes. The guided path targets Debian or Ubuntu systemd gateways on Linux amd64 and arm64 with Python 3, iproute2 and an existing wg0. It never needs a WireGuard private key.
+Use Go 1.27.5 or later and Python 3.9 or later. Verify the SSH host key through a trusted channel and check key-based login. On the gateway, verify `sudo -n true` for the deployment account or use an authorized root login. Check `ip address show wg0` and `systemctl status wg-quick@wg0`. Keep an SSH session open during changes. The guided path targets Debian or Ubuntu systemd gateways on Linux amd64 and arm64 with Python 3, iproute2 and an existing wg0. It never needs a WireGuard private key.
 
 On your controller run
 

@@ -41,7 +41,7 @@ def prerequisite(name, step):
 
 
 def prerequisites():
-    prerequisite("go", "Install Go 1.27.3 or later and add its bin directory to PATH.")
+    prerequisite("go", "Install Go 1.27.5 or later and add its bin directory to PATH.")
     prerequisite("ansible-playbook", "Run sudo apt install ansible python3-yaml on the controller.")
     prerequisite("ansible-doc", "Run sudo apt install ansible on the controller.")
     result = subprocess.run(["ansible-doc", "-t", "module", "community.general.ufw"], capture_output=True)
@@ -255,7 +255,7 @@ def preserve(text, selected):
 def local_check(path, peer):
     result = subprocess.run(["go", "run", "./service", "-checkSetup", "-wg", "-localDNS",
                              "-configFile", str(path), "-peer", peer], cwd=ROOT, capture_output=True, text=True)
-    require(result.returncode == 0, f"Review Go 1.27.3 and run make check WG=yes DNSFILTER_CONFIG={shlex.quote(str(path))} PEER={shlex.quote(peer)} privately.")
+    require(result.returncode == 0, f"Review Go 1.27.5 and run make check WG=yes DNSFILTER_CONFIG={shlex.quote(str(path))} PEER={shlex.quote(peer)} privately.")
     print(result.stdout.strip())
 
 
