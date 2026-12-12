@@ -46,3 +46,9 @@ __pycache__/
 *.db.previous-*
 *.db.before-v*
 *.db.sock
+
+# Local dashboard credentials
+admin.hash
+admin.hash.new
+admin.key
+admin.crt

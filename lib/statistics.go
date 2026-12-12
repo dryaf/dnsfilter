@@ -20,6 +20,9 @@ func (c StatisticsConfig) enabled() bool { return c.Hourly || c.UpstreamObservat
 
 // DecisionMetrics counts final results of admitted client questions only.
 type DecisionMetrics struct {
+	// Dashboard hit rate uses the same admitted sample as its denominator.
+	// The legacy cache_hits metric includes readiness traffic.
+	cacheHits   uint64
 	Admitted    uint64  `json:"admitted_requests_total"`
 	Confirmed   uint64  `json:"confirmed_blocks_total"`
 	Inferred    uint64  `json:"inferred_blocks_total"`
@@ -47,10 +50,13 @@ func (a *accounting) metrics() DecisionMetrics {
 	return m
 }
 
-func (a *accounting) record(outcome string) {
+func (a *accounting) record(outcome string, cached bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.totals.Admitted++
+	if cached {
+		a.totals.cacheHits++
+	}
 	switch outcome {
 	case confirmed:
 		a.totals.Confirmed++

@@ -10,6 +10,7 @@
 - name: Initialize deployment state
   set_fact:
     deployment_live_changes: false
+    deployment_web_prepared: false
     deployment_activation_attempted: false
     deployment_succeeded: false
     deployment_rollback_succeeded: false
@@ -48,6 +49,18 @@
       set_fact:
         deployment_probe_address: "{{ (deployment_validation.stdout | from_json).listen_addr }}"
         deployment_database_path: "{{ (deployment_validation.stdout | from_json).database_path | default('') }}"
+
+    - name: Collect exact dashboard and admin bindings
+      set_fact:
+        deployment_web: "{{ [validated.dashboard_addr | default(''), validated.admin_addr | default('')] | reject('equalto', '') | list }}"
+      vars:
+        validated: "{{ deployment_validation.stdout | from_json }}"
+
+    - name: Require WireGuard startup ordering for the private dashboard
+      assert:
+        that: wg_enabled | bool
+        fail_msg: Enable wg0 and deploy with WG=yes before activating the dashboard.
+      when: deployment_web | length > 0
 
     - name: Check database compatibility and free space before changing the host
       command:
@@ -177,6 +190,28 @@
       loop: [udp, tcp]
       when: "'firewall' in deployment_components and wg_enabled | bool"
 
+    - name: Check the installed service dependency before web activation
+      command:
+        argv: [grep, -Fx, "Requires=wg-quick@wg0.service", "{{ target_service_file }}"]
+      when: deployment_web | length > 0
+      changed_when: false
+
+    - name: Stage the UFW reconciler
+      copy:
+        src: "{{ playbook_dir }}/tasks/web_firewall.py"
+        dest: "{{ deployment_stage.path }}/web_firewall.py"
+        mode: "0600"
+
+    - name: Enable restoration of managed web rules on failure
+      set_fact:
+        deployment_web_prepared: true
+
+    - name: Restrict incoming dashboard traffic to wg0 before starting
+      command:
+        argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'prepare'] + deployment_web }}"
+      register: web_prepare
+      changed_when: "'changed' in web_prepare.stdout"
+
     - name: Mark service activation attempt
       set_fact:
         deployment_activation_attempted: true
@@ -222,6 +257,19 @@
       retries: "{{ deployment_probe_retries }}"
       delay: "{{ deployment_probe_delay }}"
       changed_when: false
+
+    - name: Verify web sockets without reading peer activity
+      wait_for:
+        host: "{{ item.rsplit(':', 1)[0] | trim('[]') }}"
+        port: "{{ item.rsplit(':', 1)[1] | int }}"
+        timeout: 5
+      loop: "{{ deployment_web }}"
+
+    - name: Retire obsolete managed web rules after activation
+      command:
+        argv: "{{ ['python3', deployment_stage.path + '/web_firewall.py', 'finalize'] + deployment_web }}"
+      register: web_finalize
+      changed_when: "'changed' in web_finalize.stdout"
 
     - name: Verify loopback port 53 before selecting local system DNS
       command:

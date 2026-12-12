@@ -37,6 +37,9 @@ environments:
         # When database.enabled is true, create this private directory once
         # outside target_dir, then uncomment and adapt the absolute path.
         # - /home/deploy/.local/share/dnsfilter:/var/lib/dnsfilter:rw,Z
+        # For HTTPS administration, provision private files separately.
+        # Start wg0 first and restrict host ingress as in docs/dashboard.md.
+        # - /home/deploy/.config/dnsfilter/admin:/etc/dnsfilter:ro,Z
       read_only: true
       auto_restart: true
       podman_args:

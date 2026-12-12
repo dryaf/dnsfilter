@@ -16,7 +16,7 @@ The primary resolver still follows the family and malware settings. Keep `resolv
 
 ## Preload before enforcement
 
-First install the new binary and retain the old binary and YAML. For upgrades from v0.2.0 or v0.3.0, [take a backup](../README.md#database-checks-and-recovery). Startup or the first offline operation migrates older databases to schema 3 with a verified snapshot. Downgrading requires the matching old database.
+First install the new binary and retain the old binary and YAML. For upgrades from v0.2.0 through v0.4.0, [take a backup](../README.md#database-checks-and-recovery). Startup or the first offline operation migrates older databases to [schema 4](dashboard.md) with a verified snapshot. Downgrading requires the matching old database.
 
 Merge these settings into your existing YAML, keeping the resolver definitions, listener and access restrictions. The example opts into one list. For a file-only setup, omit `seed_presets` and set `import_dir` to a directory readable by the service user.
 

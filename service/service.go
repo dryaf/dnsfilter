@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/kardianos/service"
 
+	"github.com/dryaf/dnsfilter/internal/password"
 	"github.com/dryaf/dnsfilter/internal/policy"
 	"github.com/dryaf/dnsfilter/internal/storage"
 	"github.com/dryaf/dnsfilter/lib"
@@ -54,6 +56,7 @@ func runMain(args []string) error {
 	listenAddr := flags.String("listenAddress", "", "sample: 127.0.0.1:5300, this overrides the one in the config")
 	svcFlag := flags.String("service", "", "Control the system service.")
 	wgFlag := flags.Bool("wg", false, "Set to true to require wg-quick@wg0.service")
+	hashPassword := flags.Bool("hashPassword", false, "Generate an Argon2id admin hash from one password on stdin.")
 	checkConfig := flags.Bool("checkConfig", false, "Validate configuration without starting listeners; print the listen address as JSON.")
 	checkDNS := flags.String("checkDNS", "", "Check UDP and TCP DNS at this local address and exit.")
 	admin := flags.String("admin", "", "Local command: statistics, observations, purge-observations, list, export, add, refresh, enable, disable, remove, rollback, check, rules, allow, deny, revoke. Put flags before the command.")
@@ -69,7 +72,7 @@ func runMain(args []string) error {
 		return err
 	}
 	actions := 0
-	for _, selected := range []bool{*admin != "", *checkConfig, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
+	for _, selected := range []bool{*hashPassword, *admin != "", *checkConfig, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
 		if selected {
 			actions++
 		}
@@ -82,6 +85,14 @@ func runMain(args []string) error {
 	}
 	if *offline {
 		return errors.New("-offline requires -admin")
+	}
+	if *hashPassword {
+		hash, err := password.Generate(os.Stdin)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(os.Stdout, hash)
+		return err
 	}
 	if *checkDB || *backup != "" || *restore != "" {
 		return databaseCommand(*configFile, *backup, *restore)
@@ -147,6 +158,12 @@ func checkConfigFile(configFile, listenAddr string) error {
 	result := map[string]string{"listen_addr": validated.ListenAddr}
 	if validated.Database.Enabled {
 		result["database_path"] = validated.Database.Path
+	}
+	if validated.Dashboard.Enabled {
+		result["dashboard_addr"] = validated.Dashboard.ListenAddr
+		if validated.Dashboard.Admin.Enabled {
+			result["admin_addr"] = validated.Dashboard.Admin.ListenAddr
+		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(result)
 }

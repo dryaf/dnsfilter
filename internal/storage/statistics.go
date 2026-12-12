@@ -146,7 +146,7 @@ func (s *Store) Observations(ctx context.Context, now time.Time) ([]Observation,
 		if err := rows.Scan(&o.Domain, &o.Role, &o.EDE, &o.QueryType, &o.First, &o.Last, &o.Count, &o.Expires); err != nil {
 			return nil, err
 		}
-		o.Label = displaySource(o.Role)
+		o.Label = DisplaySource(o.Role)
 		out = append(out, o)
 	}
 	return out, rows.Err()
@@ -154,7 +154,12 @@ func (s *Store) Observations(ctx context.Context, now time.Time) ([]Observation,
 
 // Hours returns retained anonymous buckets, including the current partial hour.
 func (s *Store) Hours(ctx context.Context, now time.Time) ([]Hour, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT hour,outcome,source,count FROM statistics_hourly WHERE hour>? ORDER BY hour DESC,outcome,source`, now.Add(-s.retention.Statistics).Unix())
+	return s.RecentHours(ctx, now, -1)
+}
+
+// RecentHours limits aggregate reads at the database. A negative limit returns all rows.
+func (s *Store) RecentHours(ctx context.Context, now time.Time, limit int) ([]Hour, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT hour,outcome,source,count FROM statistics_hourly WHERE hour>? ORDER BY hour DESC,outcome,source LIMIT ?`, now.Add(-s.retention.Statistics).Unix(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +170,7 @@ func (s *Store) Hours(ctx context.Context, now time.Time) ([]Hour, error) {
 		if err := rows.Scan(&h.Start, &h.Outcome, &h.Source, &h.Count); err != nil {
 			return nil, err
 		}
-		h.Label = displaySource(h.Source)
+		h.Label = DisplaySource(h.Source)
 		out = append(out, h)
 	}
 	return out, rows.Err()
@@ -187,7 +192,8 @@ func (s *Store) PruneHistory(ctx context.Context, now time.Time) error {
 	})
 }
 
-func displaySource(role string) string {
+// DisplaySource labels a filtering role or local list ID.
+func DisplaySource(role string) string {
 	switch role {
 	case "family":
 		return "Family filter"
@@ -200,4 +206,30 @@ func displaySource(role string) string {
 	default:
 		return strings.TrimPrefix(role, "list:")
 	}
+}
+
+// Update is a completed source check, without the download location.
+type Update struct {
+	Source, Outcome string
+	Checked         int64
+	Entries         int
+}
+
+// Updates excludes expired checks even between cleanup runs.
+func (s *Store) Updates(ctx context.Context, now time.Time, limit int) ([]Update, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT source,checked,outcome,entries FROM update_history
+ WHERE checked>? ORDER BY checked DESC,id DESC LIMIT ?`, now.Add(-s.retention.UpdateHistory).Unix(), min(50, max(1, limit)))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var updates []Update
+	for rows.Next() {
+		var u Update
+		if err := rows.Scan(&u.Source, &u.Checked, &u.Outcome, &u.Entries); err != nil {
+			return nil, err
+		}
+		updates = append(updates, u)
+	}
+	return updates, rows.Err()
 }

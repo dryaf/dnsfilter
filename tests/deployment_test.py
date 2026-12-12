@@ -12,6 +12,7 @@ import grp
 import re
 import shutil
 import sqlite3
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -82,6 +83,10 @@ class DeploymentTests(unittest.TestCase):
         (self.work / "templates").symlink_to(ROOT / "templates", target_is_directory=True)
         tasks = self.work / "tasks"
         tasks.mkdir()
+        # The isolated playbook must never invoke host UFW.
+        firewall = (ROOT / "tasks" / "web_firewall.py").read_text()
+        self.ufw = self.work / "ufw"
+        (tasks / "web_firewall.py").write_text(firewall.replace('"/usr/sbin/ufw"', repr(str(self.ufw))))
         for name in ["deploy.yml", "rollback.yml"]:
             text = (ROOT / "tasks" / name).read_text()
             text = re.sub(r"(?m)^(\s*)systemd:$", r"\1mock_systemd:", text)
@@ -157,6 +162,60 @@ state_path.write_text(json.dumps(state))
         self.assertEqual(self.resolver.read_text(), "nameserver 8.8.8.8\n")
         self.assertTrue(self.state["running"], self.output)
         self.assertTrue(self.state["healthy"], self.output)
+
+    def test_web_requires_wireguard(self):
+        self.candidate_config.write_text(VALID_CONFIG + "dashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n")
+        self.assertNotEqual(self.deploy(), 0)
+        self.assertIn("WG=yes", self.output)
+        self.assertEqual(self.state["starts"], 0)
+
+    def test_web_firewall_rollback(self):
+        self.variables.update(wg_enabled=True, deployment_components=["binary", "config"])
+        self.candidate_config.write_text(VALID_CONFIG + "dashboard: {enabled: true, listen_addr: '10.99.0.1:80'}\n# runtime-fail\n")
+        self.mock_firewall()
+        self.assertNotEqual(self.deploy(), 0)
+        self.assert_restored()
+        self.assertIn("allow in on wg0 to 10.99.0.1 port 80 proto tcp", self.ufw.with_suffix(".log").read_text())
+        self.assertEqual(self.ufw.with_suffix(".rules").read_text(), "ufw allow 22/tcp")
+
+    def test_web_enable_and_disable(self):
+        self.mock_firewall()
+        self.variables.update(wg_enabled=True, deployment_components=["binary", "config"])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.candidate_config.write_text(VALID_CONFIG + f"dashboard: {{enabled: true, listen_addr: '127.0.0.1:{port}'}}\n")
+            self.assertEqual(self.deploy(), 0, self.output)
+            rules = self.ufw.with_suffix(".rules").read_text().splitlines()
+            self.assertIn(f"allow in on wg0 to 127.0.0.1 port {port}", rules[0])
+            self.assertIn(f"deny to 127.0.0.1 port {port}", rules[1])
+            self.assertIn("After=wg-quick@wg0.service", self.unit.read_text())
+        self.variables["deployment_components"] = ["config"]
+        self.candidate_config.write_text(VALID_CONFIG)
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertEqual(self.ufw.with_suffix(".rules").read_text(), "ufw allow 22/tcp")
+
+    def mock_firewall(self):
+        self.ufw.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import sys
+state = Path(__file__).with_suffix('.rules')
+rules = state.read_text().splitlines() if state.exists() else ['ufw allow 22/tcp']
+args = sys.argv[1:]
+if args[0] == 'status':
+    print('Status: active')
+elif args[0] == 'show':
+    print(*rules, sep=chr(10))
+elif args[0] == 'insert':
+    rules.insert(0, 'ufw ' + ' '.join(args[2:]))
+elif args[0] == 'delete':
+    rules.remove('ufw ' + ' '.join(args[1:]))
+state.write_text(chr(10).join(rules))
+with state.with_suffix('.log').open('a') as log:
+    print(*args, file=log)
+""")
+        self.ufw.chmod(0o700)
 
     def test_invalid_config_never_changes_live_files_or_service(self):
         self.candidate_config.write_text("listen_addr: 127.0.0.1:53\n")

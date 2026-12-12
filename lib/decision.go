@@ -166,7 +166,7 @@ func reportable(r *dns.Msg, addr net.Addr) bool {
 }
 
 func (p *DNSFilter) record(q dns.Question, result resolution, at time.Time) {
-	p.reporting.record(result.decision.outcome)
+	p.reporting.record(result.decision.outcome, result.cached)
 	if c := p.collector.Load(); c != nil {
 		c.submit(q, result, at)
 	}

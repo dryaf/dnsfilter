@@ -39,9 +39,9 @@ func (m *Manager) Execute(ctx context.Context, args []string) (any, error) {
 	case "purge-observations":
 		return "purged", m.store.PurgeObservations(ctx)
 	case "list":
-		return m.status(), nil
+		return m.Sources(), nil
 	case "rules":
-		return m.rules(), nil
+		return m.Rules(), nil
 	case "check":
 		name, err := Canonical(args[1])
 		if err != nil {
@@ -55,9 +55,9 @@ func (m *Manager) Execute(ctx context.Context, args []string) (any, error) {
 	case "refresh":
 		return m.refreshCommand(ctx, args)
 	case "deny", "allow", "revoke":
-		return m.ruleCommand(ctx, args)
+		return m.ruleCommand(ctx, args, 0)
 	default:
-		return "updated", m.change(ctx, cmd, args[1])
+		return "updated", m.change(ctx, cmd, args[1], 0)
 	}
 }
 
@@ -72,7 +72,8 @@ func (m *Manager) refreshCommand(ctx context.Context, args []string) (any, error
 	return m.source(args[1])
 }
 
-func (m *Manager) rules() []Rule {
+// Rules returns active rules in domain order.
+func (m *Manager) Rules() []Rule {
 	rules := []Rule{}
 	now := time.Now().Unix()
 	for _, r := range m.Snapshot().rules {
@@ -84,7 +85,7 @@ func (m *Manager) rules() []Rule {
 	return rules
 }
 
-func (m *Manager) ruleCommand(ctx context.Context, args []string) (any, error) {
+func (m *Manager) ruleCommand(ctx context.Context, args []string, expected int64) (any, error) {
 	rule := Rule{Domain: args[1], Scope: args[2], Action: args[0]}
 	if len(args) == 4 {
 		ttl, err := time.ParseDuration(args[3])
@@ -93,7 +94,7 @@ func (m *Manager) ruleCommand(ctx context.Context, args []string) (any, error) {
 		}
 		rule.Expires = time.Now().Add(ttl).Unix()
 	}
-	return "updated", m.editRule(ctx, rule)
+	return "updated", m.editRule(ctx, rule, expected)
 }
 
 type response struct {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -43,6 +44,7 @@ func (c *realDNSClient) ExchangeContext(ctx context.Context, m *dns.Msg, a strin
 // Resolver Definitions
 
 type Resolver struct {
+	lastExchange  *atomic.Int64
 	dnsClient     dnsExchanger `yaml:"-"`
 	httpsClient   *http.Client `yaml:"-"`
 	Name          string       `yaml:"name"`
@@ -81,6 +83,7 @@ func (resolver *Resolver) LoadAndValidate(isTest bool) error {
 		return fmt.Errorf("unsupported resolver protocol %q (use udp, tcp, tls or https)", protocol)
 	}
 	resolver.Protocol = protocol
+	resolver.lastExchange = new(atomic.Int64)
 
 	if resolver.URL != "" {
 		parsed, err := url.ParseRequestURI(resolver.URL)
@@ -189,6 +192,13 @@ func sameQuestion(a, b dns.Question) bool {
 
 func (resolver *Resolver) resolve(ctx context.Context, m *dns.Msg, logger *slog.Logger) (*dns.Msg, bool, error) {
 	resp, err := resolver.exchangeWithCookies(ctx, m, logger)
+	if resolver.lastExchange != nil {
+		at := time.Now().Unix()
+		if err != nil {
+			at = -at
+		}
+		resolver.lastExchange.Store(at)
+	}
 	if err != nil {
 		return nil, false, err
 	}

@@ -79,7 +79,7 @@ func TestSourcesAndRecovery(t *testing.T) {
 		execute(t, m, "refresh "+name)
 		execute(t, m, "enable "+name)
 	}
-	if s := m.status()[0]; s.Entries != 2 || s.Active == 0 || s.Stale {
+	if s := m.Sources()[0]; s.Entries != 2 || s.Active == 0 || s.Stale {
 		t.Fatalf("%+v", s)
 	}
 	old := m.Snapshot()
@@ -110,7 +110,7 @@ func testRevisionRecovery(t *testing.T, m *Manager) {
 	if err := m.refresh(t.Context(), "domains", ""); err == nil {
 		t.Fatal("accepted HTML")
 	}
-	if s := m.status()[0]; s.Failures != 1 || s.Next <= time.Now().Unix() || s.LastError == "" {
+	if s := m.Sources()[0]; s.Failures != 1 || s.Next <= time.Now().Unix() || s.LastError == "" {
 		t.Fatalf("%+v", s)
 	}
 	writeList(t, m, "single.test\n")
@@ -130,7 +130,7 @@ func testRevisionRecovery(t *testing.T, m *Manager) {
 	if err != nil || restarted.Snapshot().Match("single.test", true, 0).Action != "deny" {
 		t.Fatalf("offline restart: %v", err)
 	}
-	if err = restarted.change(t.Context(), "disable", "domains"); err == nil {
+	if err = restarted.change(t.Context(), "disable", "domains", 0); err == nil {
 		t.Fatal("removed last required source")
 	}
 	if err = restarted.cleanup(t.Context()); err != nil {
@@ -212,7 +212,7 @@ func TestSeedConditionalAndStaleFetch(t *testing.T) {
 		t.Fatal("published stale result")
 	}
 	m, err = New(t.Context(), base.store, c, false)
-	if err != nil || len(m.status()) != 0 {
+	if err != nil || len(m.Sources()) != 0 {
 		t.Fatalf("preset resurrected: %v", err)
 	}
 }

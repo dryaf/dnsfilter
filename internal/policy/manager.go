@@ -43,6 +43,7 @@ type Manager struct {
 	current      atomic.Pointer[Snapshot]
 	listStats    atomic.Pointer[ListMetrics]
 	sources      []Source
+	settings     Settings
 	jobs         singleflight.Group
 	requireLists bool
 }
@@ -53,7 +54,7 @@ var generation atomic.Uint64
 // remain seeded even when an operator subsequently removes the source.
 func New(ctx context.Context, store *storage.Store, c Config, requireLists bool) (*Manager, error) {
 	m := &Manager{store: store, config: c, client: newClient(c.Bootstrap), requireLists: requireLists}
-	err := m.commit(ctx, all, func(tx *sql.Tx) error {
+	err := m.commit(ctx, 0, all, func(tx *sql.Tx) error {
 		for _, preset := range c.SeedPresets {
 			res, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO seeded_presets VALUES (?)", preset)
 			if err != nil {
@@ -89,9 +90,13 @@ const (
 	all
 )
 
-func (m *Manager) commit(ctx context.Context, kind rebuild, apply func(*sql.Tx) error) error {
+func (m *Manager) commit(ctx context.Context, expected int64, kind rebuild, apply func(*sql.Tx) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if expected != 0 && expected != m.settings.Revision {
+		return ErrConflict
+	}
+	var settings Settings
 	var sources []Source
 	var next *Snapshot
 	err := m.store.Write(ctx, func(tx *sql.Tx) error {
@@ -99,22 +104,22 @@ func (m *Manager) commit(ctx context.Context, kind rebuild, apply func(*sql.Tx) 
 			return err
 		}
 		var err error
+		// Initialize from the durable counter on startup. Every subsequent
+		// publication, including CLI and scheduled updates, invalidates old forms.
+		query := "SELECT revision,history_rows FROM settings WHERE id=1"
+		if m.current.Load() != nil {
+			query = "UPDATE settings SET revision=revision+1 WHERE id=1 RETURNING revision,history_rows"
+		}
+		if err = tx.QueryRowContext(ctx, query).Scan(&settings.Revision, &settings.HistoryRows); err != nil {
+			return err
+		}
 		sources, err = loadSources(ctx, tx)
 		if err != nil {
 			return err
 		}
 		if m.requireLists {
-			ready := false
-			for _, s := range sources {
-				if s.Enabled {
-					if s.Active == 0 || s.Entries == 0 {
-						return fmt.Errorf("source %s requires a validated revision", s.Name)
-					}
-					ready = true
-				}
-			}
-			if !ready {
-				return errors.New("no active blocklists: preload and enable a source in upstream mode first")
+			if err := requireActive(sources); err != nil {
+				return err
 			}
 		}
 		if kind == metadata {
@@ -133,6 +138,7 @@ func (m *Manager) commit(ctx context.Context, kind rebuild, apply func(*sql.Tx) 
 	if err != nil {
 		return err
 	}
+	m.settings = settings
 	m.sources = sources
 	m.sampleLists(sources)
 	if next != nil {
@@ -209,7 +215,8 @@ func (s *Snapshot) loadRules(ctx context.Context, tx *sql.Tx) error {
 	return rows.Err()
 }
 
-func (m *Manager) status() []Source {
+// Sources returns current source metadata and freshness.
+func (m *Manager) Sources() []Source {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := append([]Source{}, m.sources...)
@@ -220,7 +227,7 @@ func (m *Manager) status() []Source {
 }
 
 func (m *Manager) source(name string) (Source, error) {
-	for _, s := range m.status() {
+	for _, s := range m.Sources() {
 		if s.Name == name {
 			return s, nil
 		}
@@ -238,7 +245,7 @@ func (m *Manager) checkCurrent(s Source) error {
 	return errors.New("source changed during refresh")
 }
 
-func (m *Manager) editRule(ctx context.Context, r Rule) error {
+func (m *Manager) editRule(ctx context.Context, r Rule, expected int64) error {
 	domain, err := Canonical(r.Domain)
 	if err != nil {
 		return err
@@ -246,7 +253,7 @@ func (m *Manager) editRule(ctx context.Context, r Rule) error {
 	if r.Scope != "exact" && r.Scope != "suffix" {
 		return errors.New("expected exact or suffix")
 	}
-	return m.commit(ctx, rulesOnly, func(tx *sql.Tx) error {
+	return m.commit(ctx, expected, rulesOnly, func(tx *sql.Tx) error {
 		if r.Action == "revoke" {
 			_, err := tx.ExecContext(ctx, "DELETE FROM custom_rules WHERE domain=(SELECT id FROM domains WHERE name=?) AND scope=?", domain, r.Scope)
 			return err
@@ -274,14 +281,14 @@ func (m *Manager) add(ctx context.Context, name, format, location string) error 
 	if err := m.config.validateSource(location, format); err != nil {
 		return err
 	}
-	return m.commit(ctx, metadata, func(tx *sql.Tx) error {
+	return m.commit(ctx, 0, metadata, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO blocklists(name,format,location,enabled) VALUES(?,?,?,0)`, name, format, location)
 		return err
 	})
 }
 
-func (m *Manager) change(ctx context.Context, action, name string) error {
-	return m.commit(ctx, all, func(tx *sql.Tx) error {
+func (m *Manager) change(ctx context.Context, action, name string, expected int64) error {
+	return m.commit(ctx, expected, all, func(tx *sql.Tx) error {
 		var query string
 		switch action {
 		case "remove":
@@ -399,4 +406,21 @@ func (m *Manager) Metrics() ListMetrics {
 		stats.Age = max(0, time.Now().Unix()-stats.oldest)
 	}
 	return stats
+}
+
+func requireActive(sources []Source) error {
+	ready := false
+	for _, s := range sources {
+		if !s.Enabled {
+			continue
+		}
+		if s.Active == 0 || s.Entries == 0 {
+			return fmt.Errorf("source %s requires a validated revision", s.Name)
+		}
+		ready = true
+	}
+	if !ready {
+		return errors.New("no active blocklists: preload and enable a source in upstream mode first")
+	}
+	return nil
 }

@@ -1,0 +1,149 @@
+package lib
+
+import (
+	"container/list"
+	"maps"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dryaf/dnsfilter/internal/storage"
+)
+
+type blockedEvent struct {
+	At             time.Time
+	Domain, Reason string
+	Inferred       bool
+	EDE            uint16
+}
+
+type peerSnapshot struct {
+	Started                    time.Time
+	Total, Confirmed, Inferred uint64
+	Filters                    map[string]uint64
+	Events                     []blockedEvent
+}
+
+func (s peerSnapshot) Percentage() float64 {
+	if s.Total == 0 {
+		return 0
+	}
+	return 100 * float64(s.Confirmed) / float64(s.Total)
+}
+
+type peerEntry struct {
+	peerSnapshot
+	ip   netip.Addr
+	last time.Time
+}
+
+type peerStore struct {
+	cfg     *Config
+	now     func() time.Time
+	mu      sync.Mutex
+	entries map[netip.Addr]*list.Element
+	lru     list.List
+}
+
+func newPeerStore(cfg *Config, now func() time.Time) *peerStore {
+	return &peerStore{cfg: cfg, now: now, entries: make(map[netip.Addr]*list.Element)}
+}
+
+func (s *peerStore) remove(e *list.Element) {
+	delete(s.entries, s.lru.Remove(e).(*peerEntry).ip)
+}
+
+func (s *peerStore) lookup(ip netip.Addr, now time.Time) *peerEntry {
+	e := s.entries[ip]
+	if e == nil {
+		return nil
+	}
+	entry := e.Value.(*peerEntry)
+	d := &s.cfg.Dashboard
+	if now.Sub(entry.last) >= d.ClientIdleTTL {
+		s.remove(e)
+		return nil
+	}
+	for len(entry.Events) > 0 && now.Sub(entry.Events[0].At) >= d.HistoryTTL {
+		entry.Events[0] = blockedEvent{}
+		entry.Events = entry.Events[1:]
+	}
+	return entry
+}
+
+func (s *peerStore) record(addr net.Addr, name string, d decision) {
+	var ip netip.Addr
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		ip = a.AddrPort().Addr().Unmap()
+	case *net.TCPAddr:
+		ip = a.AddrPort().Addr().Unmap()
+	}
+	if !s.cfg.dashboardAllowed(ip) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	entry := s.lookup(ip, now)
+	if entry == nil {
+		if s.lru.Len() >= s.cfg.Dashboard.MaxClients {
+			s.remove(s.lru.Back())
+		}
+		entry = &peerEntry{ip: ip, peerSnapshot: peerSnapshot{Started: now, Filters: make(map[string]uint64)}}
+		s.entries[ip] = s.lru.PushFront(entry)
+	} else {
+		s.lru.MoveToFront(s.entries[ip])
+	}
+	entry.last = now
+	entry.Total++
+	switch d.outcome {
+	case confirmed:
+		entry.Confirmed++
+	case inferred:
+		entry.Inferred++
+	default:
+		return
+	}
+	primary := storage.DisplaySource(d.source)
+	// A series of removed/replaced sources must not grow counters forever.
+	if len(entry.Filters) >= 64 && entry.Filters[primary] == 0 {
+		primary = "Other filters"
+	}
+	entry.Filters[primary]++
+	labels := make([]string, 0, len(d.matches))
+	for _, source := range d.matches {
+		labels = append(labels, storage.DisplaySource(source))
+	}
+	if len(entry.Events) >= s.cfg.Dashboard.HistorySize {
+		entry.Events = slices.Delete(entry.Events, 0, 1)
+	}
+	entry.Events = append(entry.Events, blockedEvent{At: now, Domain: strings.TrimSuffix(name, "."), Reason: strings.Join(labels, ", "), Inferred: d.outcome == inferred, EDE: d.ede})
+}
+
+func (s *peerStore) snapshot(ip netip.Addr) peerSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.lookup(ip, s.now())
+	if entry == nil {
+		return peerSnapshot{}
+	}
+	view := entry.peerSnapshot
+	view.Filters = maps.Clone(view.Filters)
+	view.Events = slices.Clone(view.Events)
+	slices.Reverse(view.Events)
+	return view
+}
+
+func (s *peerStore) prune() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for ip := range s.entries {
+		s.lookup(ip, now)
+	}
+	return len(s.entries)
+}

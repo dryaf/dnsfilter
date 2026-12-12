@@ -19,6 +19,7 @@ It runs as a system service or a rootless Podman container on Linux servers, pro
     *   DNS TTLs account for both local cache time and HTTP `Age` on DoH responses.
     *   Combined filter decisions expire with the shortest resolver lifetime, including time spent waiting for another resolver. The same limit is sent to clients.
     *   NXDOMAIN and NODATA responses with a SOA use the smaller of its TTL and MINIMUM for negative caching; responses without a usable lifetime are not cached.
+*   **[Private WireGuard dashboard](docs/dashboard.md)** with per-address activity and optional authenticated HTTPS administration. Both web listeners default to off.
 *   **Observability:** Built-in HTTP server for **JSON metrics** (`/metrics`) and Health Checks (`/health`).
 *   **Resilience:**
     *   Panic recovery middleware.
@@ -98,7 +99,7 @@ resolver_anti_ads:
   url: https://dns.adguard-dns.com/dns-query
 ```
 
-Loopback clients are always allowed. Omitting `allowed_clients`, or setting it to an empty list, permits only loopback. This restriction applies to UDP and TCP independently of the host firewall. The supplied configuration allows private IPv4 and IPv6 ULA networks; use narrower CIDRs for your deployment. Metrics bind to loopback by default.
+DNS always permits loopback clients. Omitting `allowed_clients`, or setting it to an empty list, permits only loopback. This restriction applies to UDP and TCP independently of the host firewall. The supplied configuration allows private IPv4 and IPv6 ULA networks; use narrower CIDRs for your deployment. Metrics bind to loopback by default.
 
 Startup rejects missing required resolvers, null resolver entries, invalid addresses or client networks, negative timeouts/cache sizes, and non-HTTPS DoH URLs. The selected primary resolver is `resolver_anti_porn` when `filter_porn` is enabled, otherwise `resolver_anti_malware` when `filter_malware` is enabled, otherwise `resolver_unfiltered`. With ads filtering enabled, upstream and hybrid modes require `resolver_anti_ads`. Local mode can omit it. Any whitelist requires `resolver_unfiltered`.
 
@@ -129,6 +130,10 @@ DNS server cookies are specific to an upstream. Each upstream exchange starts wi
 
 The proxy removes upstream EDNS padding and limits UDP replies to the client's advertised size, with a 512-byte minimum and a 1,232-byte maximum. Clients can retry truncated replies over TCP. If a compressed TCP reply still exceeds 65,535 bytes, the proxy returns SERVFAIL.
 
+### WireGuard dashboard
+
+See [dashboard setup and access controls](docs/dashboard.md) to enable the personal page at `http://10.99.0.1/`. It keeps recent blocks and counters in memory for each eligible tunnel address. A separate HTTPS listener provides policy management and aggregate diagnostics. Admin access requires SQLite, an explicit admin CIDR, a certificate and a password hash. Configure host ingress on wg0 before enabling either listener.
+
 ### Optional SQLite storage
 
 Storage is disabled by default. Existing configurations create no database directory or files. Enable it with this section in `config.yml`.
@@ -140,7 +145,7 @@ database:
   cleanup_interval: 1h
 ```
 
-Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 3** adds optional anonymous hourly statistics and upstream observations alongside list revisions, memberships, rules and update history. Both collection options default to off. DNS answers stay in memory and requests never wait for SQLite. See [statistics and privacy](docs/statistics.md) before enabling storage of blocked hostnames.
+Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 4** adds a display preference and a shared revision for admin edits. It retains optional anonymous hourly statistics and upstream observations alongside list revisions, memberships, rules and update history. Both collection options default to off. DNS answers stay in memory and requests never wait for SQLite. See [statistics and privacy](docs/statistics.md) before enabling storage of blocked hostnames.
 
 Use a dedicated local directory owned by the service account (mode `0700`) with private files (`0600`). Keep the configuration and executable outside this directory. Each gateway needs its own database. The service holds an exclusive lock on `<path>.lock` while running. Leave the lock file in place after shutdown.
 
@@ -243,7 +248,7 @@ If you are running this on a WireGuard VPN server, enable the `WG` flag to autom
 make deploy WG=yes
 ```
 
-Full deployments update existing systemd units from `templates/dns-filter.service.j2`. `WG=yes` adds a dependency on `wg-quick@wg0.service`; a subsequent full deployment with `WG=no` removes it. Installation errors are reported normally.
+Full deployments update existing systemd units from `templates/dns-filter.service.j2`. `WG=yes` adds a dependency on `wg-quick@wg0.service`; a subsequent full deployment with `WG=no` removes it. The [private dashboard](docs/dashboard.md) requires `WG=yes` and active UFW for Ansible deployments. Use `make deploy-config WG=yes` for its config-only updates.
 
 ### Fast Config Update
 If you only changed `config.yml` (e.g., added a whitelist domain), use this to upload the config and reload the service without rebuilding the binary.

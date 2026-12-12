@@ -45,6 +45,7 @@ type DNSFilter struct {
 	manager   atomic.Pointer[policy.Manager]
 	reporting accounting
 	collector atomic.Pointer[collector]
+	peers     atomic.Pointer[peerStore]
 }
 
 type Stats struct {
@@ -219,6 +220,11 @@ func (p *DNSFilter) RunContext(parent context.Context) (runErr error) {
 		defer metricsListener.Close()
 	}
 
+	web, dash, err := p.bindWeb(parent)
+	if err != nil {
+		return err
+	}
+	defer closeWeb(web)
 	// No worker starts until every listener is bound and storage is ready.
 	var store *storage.Store
 	if err := p.Config.validateStorage(); err != nil {
@@ -231,7 +237,7 @@ func (p *DNSFilter) RunContext(parent context.Context) (runErr error) {
 		}
 		defer func() { runErr = errors.Join(runErr, store.Close()) }()
 	}
-	return p.serve(parent, tcp, udp, metricsListener, store)
+	return p.serve(parent, tcp, udp, metricsListener, store, web, dash)
 }
 
 type dnsListener struct {
@@ -256,7 +262,7 @@ func (p *DNSFilter) openPolicy(ctx context.Context, store *storage.Store) (*poli
 	return manager, admin, nil
 }
 
-func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.PacketConn, metricsListener net.Listener, store *storage.Store) error {
+func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.PacketConn, metricsListener net.Listener, store *storage.Store, web []webListener, dash *dashboard) error {
 	var admin *net.UnixListener
 	var manager *policy.Manager
 	if store != nil {
@@ -283,6 +289,12 @@ func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.Pack
 	}
 
 	g, ctx := errgroup.WithContext(parent)
+	if dash != nil {
+		dash.db = store
+		p.peers.Store(dash.peers)
+		defer p.peers.Store(nil)
+		dash.start(g, ctx, web)
+	}
 	if p.Cache != nil {
 		g.Go(func() error {
 			p.Cache.cleanupLoop(ctx, time.Minute)
@@ -318,6 +330,15 @@ func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.Pack
 			return nil
 		})
 	}
+	startMetrics(g, ctx, metricsServer, metricsListener, listeners)
+	g.Go(func() error {
+		<-ctx.Done()
+		return shutdownServers(metricsServer, listeners)
+	})
+	return g.Wait()
+}
+
+func startMetrics(g *errgroup.Group, ctx context.Context, metricsServer *http.Server, metricsListener net.Listener, listeners []dnsListener) {
 	if metricsServer != nil {
 		g.Go(func() error {
 			// Health checks become available only after both DNS servers start.
@@ -334,11 +355,6 @@ func (p *DNSFilter) serve(parent context.Context, tcp net.Listener, udp net.Pack
 			return nil
 		})
 	}
-	g.Go(func() error {
-		<-ctx.Done()
-		return shutdownServers(metricsServer, listeners)
-	})
-	return g.Wait()
 }
 
 func shutdownServers(metricsServer *http.Server, listeners []dnsListener) error {
@@ -383,6 +399,9 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 				result.decision = decision{outcome: failure, source: "resolver"}
 			}
 			p.record(r.Question[0], result, at)
+			if peers := p.peers.Load(); peers != nil {
+				peers.record(w.RemoteAddr(), r.Question[0].Name, result.decision)
+			}
 		}
 	}()
 
@@ -425,7 +444,7 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 type httpDiagnostics struct{}
 
 func (httpDiagnostics) Write(data []byte) (int, error) {
-	slog.Warn("metrics HTTP server diagnostic")
+	slog.Warn("HTTP server diagnostic")
 	return len(data), nil
 }
 
@@ -657,6 +676,7 @@ func (c DatabaseConfig) validate() error {
 
 // Config contains the DNS service settings and named upstream resolvers.
 type Config struct {
+	Dashboard      DashboardConfig  `yaml:"dashboard"`
 	Statistics     StatisticsConfig `yaml:"statistics"`
 	Blocklists     policy.Config    `yaml:"blocklists"`
 	Database       DatabaseConfig   `yaml:"database"`
@@ -682,7 +702,7 @@ func ConfigFromFile(path string) (*Config, error) {
 		return nil, fmt.Errorf("error reading config file: %w", err)
 	}
 
-	c := &Config{Blocklists: policy.Defaults(), Database: DatabaseConfig{
+	c := &Config{Dashboard: dashboardDefaults(), Blocklists: policy.Defaults(), Database: DatabaseConfig{
 		Path:            "/var/lib/dnsfilter/dnsfilter.db",
 		CleanupInterval: time.Hour,
 		FlushInterval:   5 * time.Second,
@@ -727,6 +747,21 @@ func (c *Config) Validate() error {
 	if err := c.validateResolvers(); err != nil {
 		return err
 	}
+	if err := c.validateAccess(); err != nil {
+		return err
+	}
+	// DNS name comparisons are case-insensitive; keep the client's wire name
+	// intact and canonicalize only the lookup keys.
+	for i, domain := range c.Whitelist {
+		if _, valid := dns.IsDomainName(domain); domain == "" || !valid {
+			return fmt.Errorf("invalid whitelist domain %q", domain)
+		}
+		c.Whitelist[i] = dns.CanonicalName(domain)
+	}
+	return nil
+}
+
+func (c *Config) validateAccess() error {
 	var networks []*net.IPNet
 	for _, cidr := range c.AllowedClients {
 		_, network, err := net.ParseCIDR(cidr)
@@ -736,13 +771,8 @@ func (c *Config) Validate() error {
 		networks = append(networks, network)
 	}
 	c.clientNetworks = networks
-	// DNS name comparisons are case-insensitive; keep the client's wire name
-	// intact and canonicalize only the lookup keys.
-	for i, domain := range c.Whitelist {
-		if _, valid := dns.IsDomainName(domain); domain == "" || !valid {
-			return fmt.Errorf("invalid whitelist domain %q", domain)
-		}
-		c.Whitelist[i] = dns.CanonicalName(domain)
+	if err := c.validateDashboard(); err != nil {
+		return fmt.Errorf("invalid dashboard: %w", err)
 	}
 	return nil
 }

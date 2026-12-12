@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,5 +160,58 @@ func TestStatisticsConfig(t *testing.T) {
 	}
 	if cfg.Statistics.UpstreamObservations || !cfg.Statistics.Hourly || cfg.Database.Retention.Observations != 2*time.Hour || cfg.Database.Retention.Statistics != 90*24*time.Hour {
 		t.Fatalf("invalid collection defaults: %+v", cfg)
+	}
+}
+
+func TestDashboardYAML(t *testing.T) {
+	base := `listen_addr: 0.0.0.0:53
+metrics_addr: 127.0.0.1:8080
+allowed_clients: [10.99.0.0/24, 'fd00::/64']
+resolver_unfiltered: {addr: '1.1.1.1:853'}
+database: {enabled: true}
+dashboard:
+  enabled: true
+  listen_addr: 10.99.0.1:80
+`
+	admin := `  admin:
+    enabled: true
+    allowed_clients: [10.99.0.2/32]
+    listen_addr: 10.99.0.1:8443
+    origin: https://admin.example.test:8443
+    password_hash_file: /etc/dnsfilter/admin.hash
+    tls_key_file: /etc/dnsfilter/admin.key
+    tls_cert_file: /etc/dnsfilter/admin.crt
+`
+	file := filepath.Join(t.TempDir(), "dashboard.yml")
+	read := func(s string) (*Config, error) {
+		if err := os.WriteFile(file, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := ConfigFromFile(file)
+		if err != nil {
+			return nil, err
+		}
+		return cfg, cfg.Validate()
+	}
+	ip := netip.MustParseAddr("fd00::2")
+	for extra, want := range map[string]bool{"": true, admin: true, "  allowed_clients: []\n": false, "  allowed_clients: ['fd00::1/128']\n": false} {
+		cfg, err := read(base + extra)
+		if err != nil || cfg.dashboardAllowed(ip) != want {
+			t.Fatal(extra, err)
+		}
+	}
+	for _, bad := range []string{
+		base + "  invalid: true\n", base + "  history_ttl: 0s\n", base + "  history_size: 51\n", base + "  client_idle_ttl: -1h\n",
+		strings.Replace(base, "10.99.0.1:80", "127.0.0.1:8080", 1),
+		strings.Replace(base+admin, "database: {enabled: true}", "", 1),
+		base + strings.Replace(admin, "https://", "http://", 1),
+		base + strings.Replace(admin, ".test:8443", ".test:8443/path", 1),
+		base + strings.Replace(admin, ".test:8443", ".test:443", 1),
+		base + strings.Replace(admin, "[10.99.0.2/32]", "[]", 1),
+		base + strings.Replace(admin, "/etc/dnsfilter/admin.hash", "admin.hash", 1),
+	} {
+		if _, err := read(bad); err == nil {
+			t.Error("accepted invalid dashboard YAML", bad)
+		}
 	}
 }

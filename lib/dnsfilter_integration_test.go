@@ -415,7 +415,7 @@ func checkDatabaseMetrics(t *testing.T, cfg *Config) {
 			break
 		}
 		m := result.Database
-		if m == nil || m.SchemaVersion != 3 || m.FreeBytes == 0 || m.SizeBytes == 0 {
+		if m == nil || m.SchemaVersion != 4 || m.FreeBytes == 0 || m.SizeBytes == 0 {
 			t.Fatalf("unexpected metrics: %+v", m)
 		}
 		if m.LastMaintenance != 0 {

@@ -1,6 +1,6 @@
 # dnsfilter roadmap for WireGuard gateways
 
-**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 is tagged locally. The v0.4.0 attribution and statistics milestone is implemented in this checkout. The v0.5.0 and v0.6.0 milestones remain proposals.
+**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 and v0.4.0 are tagged locally. The v0.5.0 dashboard and administration milestone is implemented in this checkout. v0.6.0 remains a proposal.
 
 The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer in the configured VPN range gets DNS filtering and a private page automatically. An administrator can identify the rule responsible for a block, correct a false positive, update lists and check service health. Existing installations can keep using upstream filtering without a database or web listener.
 
@@ -152,6 +152,8 @@ Save the decision alongside the cached DNS message before stripping OPT. Its exp
 
 ## v0.5.0 — Private dashboard and administration
 
+See the [dashboard operator guide](dashboard.md) for deployment, authentication and recovery. [Schema 4](../internal/storage/migrations/004_settings.sql) stores a display preference and the shared edit revision. [Peer history](../lib/peers.go) lives only in memory.
+
 ### Client identity and access
 
 Use the source address of each UDP, TCP or HTTP connection. Ignore `Forwarded`, `X-Forwarded-For`, URL selectors and cookies for peer identity. Require stable, unique tunnel addresses under the gateway's [WireGuard AllowedIPs](https://www.wireguard.com/#cryptokey-routing). Both DNS and HTTP must reach the gateway with the peer source preserved. Devices sharing a peer or source NAT share a view. IPv4 and IPv6 addresses have separate views initially. Clear the address's state before reassignment, initially by restarting the service.
@@ -166,7 +168,7 @@ Use the source address of each UDP, TCP or HTTP connection. Ignore `Forwarded`, 
 
 Do not carry the implicit DNS loopback allowance into either UI. Validate CIDRs, port conflicts and exact private bind addresses. Reject wildcard web listeners and fail startup on a missing configured interface or bind error. Avoid the existing DNS listener's fallback for the web listeners. Require real `wg0` ingress restrictions on the host as well as application checks. Restrict packets claiming the WireGuard source range to the intended interface.
 
-The current Ansible WireGuard rules cover port 53 only. Add explicit interface-scoped rules for enabled web ports and remove only rules managed by this deployment on disable or rollback. For Podman, document equivalent host rules, WireGuard startup ordering and read-only mounts for admin secrets. Give each web server bounded read, write and idle timeouts and include it in coordinated shutdown. Verify readiness without reading a peer's private history.
+The [Ansible firewall helper](../tasks/web_firewall.py) adds interface-scoped rules for enabled web ports and reconciles tagged web rules on disable or rollback. For Podman, document equivalent host rules, WireGuard startup ordering and read-only mounts for admin secrets. Give each web server bounded read, write and idle timeouts and include it in coordinated shutdown. Verify readiness without reading a peer's private history.
 
 ### Personal page
 
@@ -187,7 +189,7 @@ Ship read-only diagnostics before enabling changes. Reuse management functions f
 | Rules | Search a domain against the active snapshot, explain matching sources, add or remove a scoped exception or deny with an optional expiry |
 | Diagnostics | Resolver status, update errors, queue drops, last successful maintenance and optional aggregate observations |
 
-Admin access is off by default. Proposed design keeps the requested port 80 entry point and uses a separate VPN-only HTTPS listener for login and management. Use a configured hostname and certificate or leave admin disabled. A certificate can be obtained externally via [DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge) without exposing the web listener publicly. Keep secrets in restricted files and out of SQLite, the repository and API responses.
+Admin access is off by default. The implementation keeps the requested port 80 entry point and uses a separate VPN-only HTTPS listener for login and management. Use a configured hostname and certificate or leave admin disabled. A certificate can be obtained externally via [DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge) without exposing the web listener publicly. Keep secrets in restricted files and out of SQLite, the repository and API responses.
 
 Use [Argon2id password hashes](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), rate-limited logins, short-lived [server-side sessions](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html), Secure, HttpOnly and SameSite cookies, origin validation and [CSRF tokens](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html). Check network permissions on every request. Invalidate sessions on logout, expiry or restart. Require revision checks on edits and return a conflict on stale submissions. Show success only after durable commit and policy publication. Keep client histories inaccessible even to administrators.
 
@@ -203,9 +205,9 @@ Use [Argon2id password hashes](https://cheatsheetseries.owasp.org/cheatsheets/Pa
 
 **Release check** — Alternately query the same name from two peers with opposing policies, then reverse query order and run concurrently during a profile change. Verify correct answers, CNAME handling, cache separation, TTLs and attribution. Test IPv4, IPv6, overlapping CIDRs, unassigned clients, disabled profiles and rollback to the default.
 
-## Proposed configuration for this gateway
+## Example configuration for this gateway
 
-The following is an illustrative overlay for the future v0.5.0 schema. Keep the existing resolver definitions. Do not apply it to v0.1.x through v0.4.0. The v0.4.0 configuration supports the statistics and retention sections and excludes the dashboard section. The v0.2.0 and v0.3.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
+The following is an illustrative overlay for the v0.5.0 schema. Preload and enable the preset in upstream mode before using hybrid mode. Keep the existing resolver definitions. Do not apply it to v0.1.x through v0.4.0. The v0.4.0 configuration supports the statistics and retention sections and excludes the dashboard section. The v0.2.0 and v0.3.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
 
 ```yaml
 listen_addr: 0.0.0.0:53
@@ -253,7 +255,7 @@ dashboard:
     tls_key_file: /etc/dnsfilter/admin.key
 ```
 
-**Ownership** — YAML controls listeners, credentials, CIDRs, resolver endpoints, feature flags, filtering mode and resource limits. SQLite owns runtime list selections, imported revisions, operator rules and preferences. Seed presets populate a new database once. Reapplying YAML cannot recreate a removed preset. Keep `dashboard` and `blocklists` as the sole names for the proposed sections. The earlier `block_page` and `adblock` examples were sketches.
+**Ownership** — YAML controls listeners, credentials, CIDRs, resolver endpoints, feature flags, filtering mode and resource limits. SQLite owns runtime list selections, imported revisions, operator rules and preferences. Seed presets populate a new database once. Reapplying YAML cannot recreate a removed preset. Keep `dashboard` and `blocklists` as the section names. The earlier `block_page` and `adblock` examples were sketches.
 
 **Compatibility** — Omitted sections preserve existing upstream-only filtering. Require storage for managed lists, persisted statistics, administration and profiles. A personal page alone can use memory. Reject an enabled admin area without the dashboard, TLS files or admin CIDRs. Validate syntax and required settings in `-checkConfig`, then verify live file readability under the service identity before activation.
 

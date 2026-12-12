@@ -24,7 +24,7 @@ func (m *Manager) refresh(ctx context.Context, name, approval string) error {
 			err = errors.New("candidate differs from approved checksum")
 		}
 		if err == nil {
-			err = m.publish(ctx, s, data, approval != "")
+			err = m.publish(ctx, s, data, approval != "", 0)
 		}
 		if err != nil && ctx.Err() == nil {
 			err = errors.Join(err, m.failed(ctx, s, data, err))
@@ -36,7 +36,7 @@ func (m *Manager) refresh(ctx context.Context, name, approval string) error {
 
 func (m *Manager) failed(ctx context.Context, s Source, data candidate, cause error) error {
 	delay := min(m.config.UpdateInterval, m.config.RetryInterval<<min(s.Failures, 6))
-	return m.commit(ctx, metadata, func(tx *sql.Tx) error {
+	return m.commit(ctx, 0, metadata, func(tx *sql.Tx) error {
 		if err := m.checkCurrent(s); err != nil {
 			return err
 		}
@@ -57,7 +57,7 @@ func history(ctx context.Context, tx *sql.Tx, source Source, outcome string, dat
 	return err
 }
 
-func (m *Manager) publish(ctx context.Context, s Source, data candidate, approved bool) error {
+func (m *Manager) publish(ctx context.Context, s Source, data candidate, approved bool, expected int64) error {
 	changed := !data.unchanged && s.Checksum != data.checksum
 	kind := metadata
 	if changed && s.Enabled {
@@ -66,7 +66,7 @@ func (m *Manager) publish(ctx context.Context, s Source, data candidate, approve
 	// Schedule the next check within five percent of the configured interval.
 	interval := m.config.UpdateInterval
 	jitter := rand.N(interval/10) - interval/20 // #nosec G404 -- scheduling jitter only
-	return m.commit(ctx, kind, func(tx *sql.Tx) error {
+	return m.commit(ctx, expected, kind, func(tx *sql.Tx) error {
 		if err := m.checkCurrent(s); err != nil {
 			return err
 		}
@@ -157,7 +157,7 @@ func (m *Manager) Run(ctx context.Context, cleanupInterval time.Duration) {
 	cleanup := time.NewTicker(cleanupInterval)
 	defer cleanup.Stop()
 	for {
-		for _, s := range m.status() {
+		for _, s := range m.Sources() {
 			if ctx.Err() != nil {
 				return
 			}

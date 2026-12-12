@@ -1,0 +1,24 @@
+{{define "head"}}<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.}} · dnsfilter</title><link rel="stylesheet" href="/style.css"></head><body>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 32 36" width="30" height="34" aria-hidden="true"><path fill="#66e5c4" d="M16 1 30 6v11q0 10-14 18Q2 27 2 17V6z"/><path fill="none" stroke="#122e42" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="m9 17 5 5 9-10"/></svg>dnsfilter</div>{{end}}
+{{define "personal"}}{{template "head" "My DNS activity"}}
+<div class="tools">{{if .Admin}}<a href="/admin">Administration ↗</a>{{end}}<span class="private">Private view</span></div></div></header>
+<main class="wrap"><div class="heading"><div><h1>My DNS activity</h1>
+<p>{{if .Started.IsZero}}Waiting for the first DNS request from this address.{{else}}Counting since {{stamp .Started.Unix}}{{end}}</p></div>
+<a class="button" href="/"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-7l3 3m0-7v7h-7"/></svg>Refresh</a></div>
+<div class="stats">
+<div>DNS requests<strong>{{.Total}}</strong></div>
+<div>Confirmed blocks<strong class="teal">{{.Confirmed}}</strong></div>
+<div>Confirmed rate<strong>{{printf "%.1f" .Percentage}}%</strong></div>
+<div>Inferred blocks<strong>{{.Inferred}}</strong></div></div>
+<div class="columns"><section>
+<h2>Recent blocks</h2><p>Up to {{.Size}} events from the last {{duration .TTL}}</p>
+{{if .Events}}<div class="scroll"><table><thead><tr><th>Domain</th><th>Reason</th><th>Time · UTC</th></tr></thead>
+<tbody>{{range .Events}}<tr><td class="mono">{{.Domain}}</td><td>{{.Reason}}{{if .EDE}} · EDE {{.EDE}}{{end}}<br><span class="tag {{if .Inferred}}warn{{end}}">{{if .Inferred}}Inferred{{else}}Confirmed{{end}}</span></td><td>{{clock .At}}</td></tr>{{end}}</tbody></table></div>
+{{else}}<div class="empty"><b>No recent blocks</b><p>Blocked domains from this address will appear here.</p></div>{{end}}</section>
+<aside><section><h2>Blocks by filter</h2><p>One primary filter per event</p>
+{{range $label,$n:=.Filters}}<div class="filter"><div><b>{{$label}}</b> {{$n}}</div><progress value="{{$n}}" max="{{sum $.Confirmed $.Inferred}}"></progress></div>{{else}}<p class="empty">No blocks counted yet.</p>{{end}}</section>
+<section class="note"><h2>About these numbers</h2><p>DNS includes background traffic from apps. The rate counts confirmed blocks only. An inferred block means a filter returned an unspecified address without an explicit policy code.</p>
+<p>Devices sharing your VPN address share this view. Totals reset on restart or eviction.</p></section></aside></div>
+</main></body></html>{{end}}
