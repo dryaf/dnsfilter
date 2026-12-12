@@ -86,3 +86,35 @@ func TestConcurrentDashboardWriters(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshStatusPreservesApproval(t *testing.T) {
+	m := profileManager(t)
+	writeList(t, m, "a.test\n")
+	execute(t, m, "add demo domains file:feed")
+	execute(t, m, "refresh demo")
+	execute(t, m, "enable demo")
+	v, err := m.PreviewProfiles(exampleProfiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execute(t, m, "refresh demo")
+	writeList(t, m, "invalid\n")
+	if err = m.refresh(t.Context(), "demo", ""); err == nil {
+		t.Fatal("expected invalid update")
+	}
+	if m.Sources()[0].Failures != 1 || m.Settings().Revision != v.Revision {
+		t.Fatal("metadata invalidated approval")
+	}
+	if err = m.ApplyProfiles(t.Context(), v.Document, v.Revision, v.Checksum); err != nil {
+		t.Fatal(err)
+	}
+	v, err = m.PreviewProfiles(emptyProfiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeList(t, m, "b.test\n")
+	execute(t, m, "refresh demo")
+	if err = m.ApplyProfiles(t.Context(), v.Document, v.Revision, v.Checksum); !errors.Is(err, ErrConflict) {
+		t.Fatal("content change accepted stale approval", err)
+	}
+}

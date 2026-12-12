@@ -31,6 +31,12 @@ cache_size: 10000          # New: Max number of cached DNS responses
 #   bootstrap_dns: 1.1.1.1:53
 #   import_dir: /var/lib/dnsfilter/imports
 
+# Optional CIDR-based filtering requires database.enabled. Manage the
+# policy document separately through Profiles or -admin profile-preview.
+# See docs/profiles.md. Unassigned clients use the global policy.
+# profiles:
+#   enabled: false
+
 # Optional personal activity page. See docs/dashboard.md for firewall,
 # TLS and credential setup. Restrict global allowed_clients to your VPN.
 # dashboard:
@@ -50,21 +56,16 @@ cache_size: 10000          # New: Max number of cached DNS responses
 #     tls_cert_file: /etc/dnsfilter/admin.crt
 #     tls_key_file: /etc/dnsfilter/admin.key
 
-# DNS always allows loopback. Restrict these networks to your VPN/LAN subnets.
-# If omitted or empty, only loopback clients are accepted.
-allowed_clients:
-  - 10.0.0.0/8
-  - 172.16.0.0/12
-  - 192.168.0.0/16
-  - fc00::/7
+# Loopback only. In your private copy, replace [] with your actual tunnel
+# network, for example [10.99.0.0/24]. A single peer uses /32 or /128.
+allowed_clients: []
 
 filter_malware: true
 filter_porn: true
 filter_ads: true
 
-whitelist:
-  - yts.bz
-  - thepiratebay.org
+# Exact names here bypass all filtering for every client.
+whitelist: []
 
 resolver_unfiltered:
   name: cloudflare-dns.com

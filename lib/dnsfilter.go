@@ -246,12 +246,17 @@ type dnsListener struct {
 	started, done chan struct{}
 }
 
-func (p *DNSFilter) openPolicy(ctx context.Context, store *storage.Store) (*policy.Manager, *net.UnixListener, error) {
-	settings := p.Config.Blocklists.WithDefaults()
+// LoadPolicy uses the same startup prerequisites for serving, offline edits and checks.
+func (c *Config) LoadPolicy(ctx context.Context, store *storage.Store) (*policy.Manager, error) {
+	settings := c.Blocklists.WithDefaults()
 	if err := settings.Validate(true); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	manager, err := policy.New(ctx, store, settings, p.Config.FilterAds && settings.Mode != "upstream")
+	return policy.NewWithProfiles(ctx, store, settings, c.FilterAds && settings.Mode != "upstream", c.ProfileOptions())
+}
+
+func (p *DNSFilter) openPolicy(ctx context.Context, store *storage.Store) (*policy.Manager, *net.UnixListener, error) {
+	manager, err := p.Config.LoadPolicy(ctx, store)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load policy: %w", err)
 	}
@@ -386,6 +391,7 @@ func (p *DNSFilter) Resolve(w dns.ResponseWriter, r *dns.Msg) {
 
 func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter, r *dns.Msg) {
 	var admitted bool
+	var ip netip.Addr
 	var at time.Time
 	var result resolution
 	defer func() {
@@ -400,7 +406,7 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 			}
 			p.record(r.Question[0], result, at)
 			if peers := p.peers.Load(); peers != nil {
-				peers.record(w.RemoteAddr(), r.Question[0].Name, result.decision)
+				peers.record(ip, r.Question[0].Name, result.decision)
 			}
 		}
 	}()
@@ -413,7 +419,8 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 	// Apply access control before cache lookup or any upstream work. Loopback
 	// is always available for the host's own resolver; other clients need an
 	// explicit network grant in the configuration.
-	if !p.Config.allowsClient(w.RemoteAddr()) {
+	remote := w.RemoteAddr()
+	if !p.Config.allowsClient(remote) {
 		_ = writeDNSResponse(w, r, new(dns.Msg).SetRcode(r, dns.RcodeRefused))
 		return
 	}
@@ -425,10 +432,11 @@ func (p *DNSFilter) resolveRequest(parent context.Context, w dns.ResponseWriter,
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	admitted = reportable(r, w.RemoteAddr())
+	ip = clientAddress(remote)
+	admitted = reportable(r, remote)
 	at = p.now()
 	var err error
-	result, err = p.resolve(ctx, r, slog.Default(), true)
+	result, err = p.resolve(ctx, r, slog.Default(), true, ip)
 	if err != nil {
 		atomic.AddUint64(&p.stats.ErrorsTotal, 1)
 		slog.Error("DNS resolution failed")
@@ -524,35 +532,15 @@ func (p *DNSFilter) upstream(ctx context.Context, request *dns.Msg, logger *slog
 	// Ask filtering upstreams for EDE even for legacy clients. The downstream
 	// writer removes OPT when the client did not request EDNS. Signed queries
 	// cannot be altered without invalidating their authentication.
-	if (pl.ads || p.Config.FilterMalware || p.Config.FilterPorn) && m.IsEdns0() == nil && !signed(m) {
+	if (pl.ads || pl.primary != "unfiltered") && m.IsEdns0() == nil && !signed(m) {
 		m.SetEdns0(maxUDPPayloadSize, false)
 	}
 
-	firstResolver, err := p.getPrimaryResolver()
-	if err != nil {
-		return resolution{}, err
+	primary := p.Config.Resolvers[resolverForRole[pl.primary]]
+	if primary == nil {
+		return resolution{}, errors.New("configured primary resolver not found")
 	}
-
-	return p.resolveConcurrently(ctx, m, firstResolver, logger, pl.ads)
-}
-
-func (p *DNSFilter) getPrimaryResolver() (*Resolver, error) {
-	var resolver *Resolver
-	var exists bool
-
-	switch {
-	case p.Config.FilterPorn:
-		resolver, exists = p.Config.Resolvers["resolver_anti_porn"]
-	case p.Config.FilterMalware:
-		resolver, exists = p.Config.Resolvers["resolver_anti_malware"]
-	default:
-		resolver, exists = p.Config.Resolvers["resolver_unfiltered"]
-	}
-
-	if !exists || resolver == nil {
-		return nil, fmt.Errorf("configured primary resolver not found")
-	}
-	return resolver, nil
+	return p.resolveConcurrently(ctx, m, primary, logger, pl)
 }
 
 type resolveResult struct {
@@ -587,7 +575,9 @@ func resolveSafely(ctx context.Context, resolver *Resolver, m *dns.Msg, logger *
 	return result
 }
 
-func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary *Resolver, logger *slog.Logger, withAds bool) (resolution, error) {
+func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary *Resolver, logger *slog.Logger, pl lookupPlan) (resolution, error) {
+	role := p.primaryRole(pl.primary)
+	withAds := pl.ads
 	resolvers := []*Resolver{primary}
 	if withAds {
 		ads := p.Config.Resolvers["resolver_anti_ads"]
@@ -615,7 +605,7 @@ func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary
 	for i, result := range results {
 		if result.gotFiltered {
 			atomic.AddUint64(&p.stats.BlockedTotal, 1)
-			return p.selected(results, i), nil
+			return selected(results, i, role), nil
 		}
 	}
 	for i, result := range results {
@@ -639,7 +629,7 @@ func (p *DNSFilter) resolveConcurrently(ctx context.Context, m *dns.Msg, primary
 		// A verdict without a cacheable lifetime authorizes only this lookup.
 		limitResponseTTL(primaryMsg, min(primaryTTL, adsTTL))
 	}
-	return p.selected(results, 0), nil
+	return selected(results, 0, role), nil
 }
 
 // Config Definitions
@@ -676,6 +666,7 @@ func (c DatabaseConfig) validate() error {
 
 // Config contains the DNS service settings and named upstream resolvers.
 type Config struct {
+	Profiles       ProfilesConfig   `yaml:"profiles"`
 	Dashboard      DashboardConfig  `yaml:"dashboard"`
 	Statistics     StatisticsConfig `yaml:"statistics"`
 	Blocklists     policy.Config    `yaml:"blocklists"`
@@ -685,7 +676,7 @@ type Config struct {
 	RequestTimeout time.Duration    `yaml:"request_timeout"`
 	CacheSize      int              `yaml:"cache_size"`
 	AllowedClients []string         `yaml:"allowed_clients"`
-	clientNetworks []*net.IPNet
+	clientNetworks []netip.Prefix
 
 	FilterMalware bool `yaml:"filter_malware"`
 	FilterPorn    bool `yaml:"filter_porn"`
@@ -708,6 +699,9 @@ func ConfigFromFile(path string) (*Config, error) {
 		FlushInterval:   5 * time.Second,
 		Retention:       storage.DefaultRetention(),
 	}}
+	if err := checkConfigDocument(data); err != nil {
+		return nil, err
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	err = decoder.Decode(c)
@@ -762,13 +756,9 @@ func (c *Config) Validate() error {
 }
 
 func (c *Config) validateAccess() error {
-	var networks []*net.IPNet
-	for _, cidr := range c.AllowedClients {
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			return fmt.Errorf("invalid allowed_clients network %q: %w", cidr, err)
-		}
-		networks = append(networks, network)
+	networks, err := prefixes(c.AllowedClients)
+	if err != nil {
+		return fmt.Errorf("allowed_clients: %w", err)
 	}
 	c.clientNetworks = networks
 	if err := c.validateDashboard(); err != nil {
@@ -778,6 +768,9 @@ func (c *Config) validateAccess() error {
 }
 
 func (c *Config) validateStorage() error {
+	if c.Profiles.Enabled && !c.Database.Enabled {
+		return errors.New("profiles require database.enabled")
+	}
 	if c.Statistics.enabled() && !c.Database.Enabled {
 		return errors.New("statistics collection requires database.enabled")
 	}
@@ -785,12 +778,7 @@ func (c *Config) validateStorage() error {
 }
 
 func (c *Config) validateResolvers() error {
-	primary := "resolver_unfiltered"
-	if c.FilterPorn {
-		primary = "resolver_anti_porn"
-	} else if c.FilterMalware {
-		primary = "resolver_anti_malware"
-	}
+	primary := resolverForRole[c.defaultPrimary()]
 	required := []string{primary}
 	if c.FilterAds && c.Blocklists.Mode != "local" {
 		required = append(required, "resolver_anti_ads")
@@ -830,22 +818,6 @@ func validateListenAddress(addr string) error {
 }
 
 func (c *Config) allowsClient(addr net.Addr) bool {
-	var ip net.IP
-	switch addr := addr.(type) {
-	case *net.UDPAddr:
-		ip = addr.IP
-	case *net.TCPAddr:
-		ip = addr.IP
-	default:
-		return false
-	}
-	if ip.IsLoopback() {
-		return true
-	}
-	for _, network := range c.clientNetworks {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	ip := clientAddress(addr).WithZone("")
+	return ip.IsLoopback() || containsIP(c.clientNetworks, ip)
 }

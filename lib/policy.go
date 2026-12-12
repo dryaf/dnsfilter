@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +19,8 @@ import (
 // for this request, even if a refresh publishes while a resolver is running.
 type lookupPlan struct {
 	snapshot               *policy.Snapshot
+	profile                policy.Selection
+	primary, mode          string
 	decision               policy.Decision
 	whitelist, public, ads bool
 }
@@ -31,24 +35,81 @@ func (c *Config) whitelisted(name string) bool {
 	return false
 }
 
-func (p *DNSFilter) plan(name string) lookupPlan {
-	snapshot := p.manager.Load().Snapshot()
-	cfg := p.Config
-	plan := lookupPlan{snapshot: snapshot, whitelist: cfg.whitelisted(name)}
-	if plan.whitelist {
-		return plan
+// ProfilesConfig is an operator-controlled switch. Profiles and their
+// assignments belong to SQLite, independently of YAML redeployments.
+type ProfilesConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+var resolverForRole = map[string]string{
+	"family": "resolver_anti_porn", "malware": "resolver_anti_malware",
+	"unfiltered": "resolver_unfiltered", "ads": "resolver_anti_ads",
+}
+
+// ProfileOptions captures available roles for both offline and live validation.
+func (c *Config) ProfileOptions() policy.ProfileOptions {
+	opts := policy.ProfileOptions{
+		Enabled: c.Profiles.Enabled, Resolvers: map[string]policy.ResolverEndpoint{},
+		Primary: c.defaultPrimary(), Ads: c.defaultAds(),
+		Whitelist: slices.Clone(c.Whitelist), AllowedClients: slices.Clone(c.AllowedClients),
 	}
-	plan.public = cfg.FilterAds && (cfg.Blocklists.Mode == "hybrid" || cfg.Blocklists.Mode == "local")
-	plan.decision = snapshot.Match(name, plan.public, p.now().Unix())
-	plan.ads = cfg.FilterAds && cfg.Blocklists.Mode != "local" && plan.decision.Action != "allow"
-	return plan
+	for role, name := range resolverForRole {
+		if r := c.Resolvers[name]; r != nil {
+			opts.Resolvers[role] = policy.ResolverEndpoint{
+				Protocol: r.Protocol, Addr: r.Addr, URL: r.URL, TLSServerName: r.TLSServerName,
+			}
+		}
+	}
+	return opts
+}
+
+func (c *Config) defaultPrimary() string {
+	switch {
+	case c.FilterPorn:
+		return "family"
+	case c.FilterMalware:
+		return "malware"
+	default:
+		return "unfiltered"
+	}
+}
+
+func (c *Config) defaultAds() string {
+	if !c.FilterAds {
+		return "off"
+	}
+	if c.Blocklists.Mode == "" {
+		return "upstream"
+	}
+	return c.Blocklists.Mode
+}
+
+func (p *DNSFilter) plan(name string, ip netip.Addr) lookupPlan {
+	snapshot := p.manager.Load().Snapshot()
+	sel := snapshot.Select(ip)
+	cfg := p.Config
+	pl := lookupPlan{snapshot: snapshot, profile: sel, primary: sel.Primary, mode: sel.Ads, whitelist: cfg.whitelisted(name)}
+	if pl.whitelist {
+		pl.primary, pl.mode = "unfiltered", "off"
+		return pl
+	}
+	if pl.primary == "" || pl.primary == "inherit" {
+		pl.primary = cfg.defaultPrimary()
+	}
+	if pl.mode == "" || pl.mode == "inherit" {
+		pl.mode = cfg.defaultAds()
+	}
+	pl.public = pl.mode == "local" || pl.mode == "hybrid"
+	pl.decision = snapshot.MatchProfile(name, pl.public, p.now().Unix(), sel)
+	pl.ads = (pl.mode == "upstream" || pl.mode == "hybrid") && pl.decision.Action != "allow"
+	return pl
 }
 
 func (pl lookupPlan) cacheKey(base string) string {
 	if base == "" || pl.snapshot == nil {
 		return base
 	}
-	return fmt.Sprintf("%s|%d|%t|%t|%t|%s|%d", base, pl.snapshot.Generation, pl.whitelist, pl.public, pl.ads, pl.decision.Action, pl.decision.Expires)
+	return fmt.Sprintf("%s|%d|%s|%d|%t|%s|%s|%s|%d", base, pl.snapshot.Generation, pl.profile.ID, pl.profile.Revision, pl.whitelist, pl.primary, pl.mode, pl.decision.Action, pl.decision.Expires)
 }
 
 func signed(m *dns.Msg) bool {
@@ -122,21 +183,7 @@ func (p *DNSFilter) finish(req *dns.Msg, result resolution, pl lookupPlan) (reso
 	if pl.whitelist || pl.snapshot == nil {
 		return result, true
 	}
-	expiry := pl.decision.Expires
-	var deny policy.Decision
-	for _, rr := range result.msg.Answer {
-		alias, ok := rr.(*dns.CNAME)
-		if !ok || p.Config.whitelisted(alias.Target) {
-			continue
-		}
-		d := pl.snapshot.Match(alias.Target, pl.public, p.now().Unix())
-		expiry = sooner(expiry, d.Expires)
-		if d.Action == "deny" {
-			deny.Action = "deny"
-			deny.Custom = deny.Custom || d.Custom
-			deny.Sources = append(deny.Sources, d.Sources...)
-		}
-	}
+	deny, expiry := p.aliasPolicy(result.msg, pl)
 	if deny.Action == "deny" {
 		if signed(result.msg) {
 			return refused(req), false
@@ -158,12 +205,12 @@ func (p *DNSFilter) finish(req *dns.Msg, result resolution, pl lookupPlan) (reso
 }
 
 func (p *DNSFilter) lookup(ctx context.Context, r *dns.Msg, logger *slog.Logger, useCache bool) (*dns.Msg, error) {
-	result, err := p.resolve(ctx, r, logger, useCache)
+	result, err := p.resolve(ctx, r, logger, useCache, netip.Addr{})
 	return result.msg, err
 }
 
-func (p *DNSFilter) resolve(ctx context.Context, r *dns.Msg, logger *slog.Logger, useCache bool) (resolution, error) {
-	pl := p.plan(r.Question[0].Name)
+func (p *DNSFilter) resolve(ctx context.Context, r *dns.Msg, logger *slog.Logger, useCache bool, ip netip.Addr) (resolution, error) {
+	pl := p.plan(r.Question[0].Name, ip)
 	if pl.decision.Action == "deny" {
 		return p.local(r, pl.decision, pl.decision.Expires), nil
 	}
@@ -189,4 +236,26 @@ func (p *DNSFilter) resolve(ctx context.Context, r *dns.Msg, logger *slog.Logger
 		p.Cache.set(cacheKey, result.msg, result.decision)
 	}
 	return result, nil
+}
+
+func (p *DNSFilter) aliasPolicy(msg *dns.Msg, pl lookupPlan) (policy.Decision, int64) {
+	expiry := pl.decision.Expires
+	var deny policy.Decision
+	for _, rr := range msg.Answer {
+		alias, ok := rr.(*dns.CNAME)
+		if !ok || p.Config.whitelisted(alias.Target) {
+			continue
+		}
+		d := pl.snapshot.MatchProfile(alias.Target, pl.public, p.now().Unix(), pl.profile)
+		expiry = sooner(expiry, d.Expires)
+		if d.Action == "deny" {
+			deny.Action = "deny"
+			if d.Custom && (!deny.Custom || !d.ProfileRule) {
+				deny.Custom = true
+				deny.ProfileRule = d.ProfileRule
+			}
+			deny.Sources = append(deny.Sources, d.Sources...)
+		}
+	}
+	return deny, expiry
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,11 +40,7 @@ func setupPolicy(t *testing.T) *policyHarness {
 			t.Error(err)
 		}
 	})
-	m, err := policy.New(t.Context(), store, cfg, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := &policyHarness{t: t, manager: m}
+	h := &policyHarness{t: t}
 	resolver := func(counter *atomic.Int32) *Resolver {
 		return &Resolver{dnsClient: &mockDNSClient{Handler: func(q *dns.Msg) (*dns.Msg, error) {
 			counter.Add(1)
@@ -58,6 +55,12 @@ func setupPolicy(t *testing.T) *policyHarness {
 	h.filter = &DNSFilter{Config: &Config{Blocklists: cfg, FilterAds: true, FilterMalware: true, Whitelist: []string{"safe.ad.test."}, Resolvers: map[string]*Resolver{
 		"resolver_unfiltered": resolver(&h.unfiltered), "resolver_anti_ads": resolver(&h.ads), "resolver_anti_malware": resolver(&h.primary),
 	}}, Cache: NewDNSCache(50, 1), stats: &Stats{}}
+	h.filter.Config.Profiles.Enabled = true
+	m, err := policy.NewWithProfiles(t.Context(), store, cfg, false, h.filter.Config.ProfileOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.manager = m
 	h.filter.manager.Store(m)
 	if err := os.WriteFile(filepath.Join(dir, "list"), []byte("ad.test\ntarget.test\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -159,7 +162,7 @@ func TestPolicyCacheAndAliases(t *testing.T) {
 	h.edit("revoke target.test exact")
 	// Simulate an existing positive cache record to verify hit-path inspection.
 	q := new(dns.Msg).SetQuestion("alias.test.", dns.TypeA)
-	key := h.filter.plan("alias.test.").cacheKey(h.filter.Cache.GenerateRequestKey(q))
+	key := h.filter.plan("alias.test.", netip.Addr{}).cacheKey(h.filter.Cache.GenerateRequestKey(q))
 	alias := new(dns.Msg).SetReply(q)
 	alias.Answer = []dns.RR{&dns.CNAME{Hdr: dns.RR_Header{Name: "alias.test.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 120}, Target: "target.test."}, &dns.A{Hdr: dns.RR_Header{Name: "target.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(1, 2, 3, 4)}}
 	h.filter.Cache.Set(key, alias)
@@ -196,7 +199,7 @@ func TestTemporaryAllowExpires(t *testing.T) {
 	if msg.Rcode != dns.RcodeSuccess || msg.Answer[0].Header().Ttl > 2 || h.ads.Load() != 0 {
 		t.Fatal("temporary allow not bounded")
 	}
-	expiry := h.filter.plan("x.ad.test").decision.Expires
+	expiry := h.filter.plan("x.ad.test", netip.Addr{}).decision.Expires
 	time.Sleep(time.Until(time.Unix(expiry, 0)) + time.Millisecond)
 	if h.query("x.ad.test").Rcode != dns.RcodeNameError {
 		t.Fatal("expired allow still active")

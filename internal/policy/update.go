@@ -36,7 +36,7 @@ func (m *Manager) refresh(ctx context.Context, name, approval string) error {
 
 func (m *Manager) failed(ctx context.Context, s Source, data candidate, cause error) error {
 	delay := min(m.config.UpdateInterval, m.config.RetryInterval<<min(s.Failures, 6))
-	return m.commit(ctx, 0, metadata, func(tx *sql.Tx) error {
+	return m.commit(ctx, 0, refreshStatus, func(tx *sql.Tx) error {
 		if err := m.checkCurrent(s); err != nil {
 			return err
 		}
@@ -60,7 +60,9 @@ func history(ctx context.Context, tx *sql.Tx, source Source, outcome string, dat
 func (m *Manager) publish(ctx context.Context, s Source, data candidate, approved bool, expected int64) error {
 	changed := !data.unchanged && s.Checksum != data.checksum
 	kind := metadata
-	if changed && s.Enabled {
+	if !changed {
+		kind = refreshStatus
+	} else if s.Enabled {
 		kind = all
 	}
 	// Schedule the next check within five percent of the configured interval.

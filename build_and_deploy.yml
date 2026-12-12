@@ -12,7 +12,7 @@
     target_service_file: "/etc/systemd/system/{{ service_name }}.service"
     target_resolv_conf: /etc/resolv.conf
     local_binary_path: "{{ playbook_dir }}/service/{{ binary_name }}_linux"
-    local_config_path: "{{ playbook_dir }}/config.yml"
+    local_config_path: "{{ lookup('env', 'DNSFILTER_CONFIG') | default(playbook_dir + '/config.yml', true) }}"
     wg_required: "auto"
     use_local_dns: "yes"
     deployment_probe_retries: 6

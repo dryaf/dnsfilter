@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/kardianos/service"
 
+	"github.com/dryaf/dnsfilter/internal/policy"
 	"github.com/dryaf/dnsfilter/internal/storage"
 	"github.com/dryaf/dnsfilter/lib"
 )
@@ -323,5 +326,155 @@ func TestOfflinePolicyCLI(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	if err = run("list"); err == nil {
 		t.Fatal("offline access during live operation")
+	}
+}
+
+func TestProfileCLI(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "gateway.yml")
+	db := filepath.Join(dir, "state", "dns.db")
+	draft := filepath.Join(dir, "profiles.yml")
+	cfg := "listen_addr: 127.0.0.1:0\nresolver_unfiltered: {addr: '127.0.0.1:53'}\ndatabase: {enabled: true, path: " + db + "}\nprofiles: {enabled: true}\n"
+	if err := os.WriteFile(file, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runMain([]string{"-checkConfig", "-configFile", file}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Fatal("preflight accessed SQLite")
+	}
+	run := func(args ...string) error {
+		return runMain(append([]string{"-configFile", file, "-offline", "-admin"}, args...))
+	}
+	if err := run("profile-preview", draft); err == nil {
+		t.Fatal("missing input accepted")
+	}
+	if err := os.WriteFile(draft, make([]byte, policy.MaxProfileBytes+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("profile-preview", draft); err == nil {
+		t.Fatal("oversized input accepted")
+	}
+	raw := "profiles: [{id: work, primary: unfiltered}]\nassignments: [{profile: work, cidr: 10.0.0.1/32}]\n"
+	if err := os.WriteFile(draft, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("profile-preview", draft); err != nil {
+		t.Fatal(err)
+	}
+	verifyOfflineProfiles(t, file, raw, run, draft)
+}
+
+func verifyOfflineProfiles(t *testing.T, file, raw string, run func(...string) error, draft string) {
+	t.Helper()
+	cfg, err := lib.ConfigFromFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.Context(), cfg.Database.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := policy.NewWithProfiles(t.Context(), store, cfg.Blocklists, false, cfg.ProfileOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := m.PreviewProfiles(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"profile-apply", draft, strconv.FormatInt(preview.Revision, 10), preview.Checksum}
+	if err = run(args...); err != nil {
+		t.Fatal(err)
+	}
+	if err = run(args...); err == nil {
+		t.Fatal("stale command accepted")
+	}
+	if err = run("profiles"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOfflineListGuardAndPolicyCheck(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state", "gateway.db")
+	file := filepath.Join(dir, "gateway.yml")
+	cfg := "listen_addr: 127.0.0.1:0\nresolver_unfiltered: {addr: '127.0.0.1:53'}\ndatabase: {enabled: true, path: " + path + "}\nfilter_ads: true\nblocklists: {mode: local, import_dir: " + dir + "}\n"
+	if err := os.WriteFile(file, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "feed"), []byte("blocked.test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) error { return runMain(append([]string{"-configFile", file}, args...)) }
+	if err := run("-checkConfig"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("-checkPolicy"); !errors.Is(err, policy.ErrDefaultLists) {
+		t.Fatal("preflight missed invalid policy", err)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatal("preflight created state")
+	}
+	for _, args := range [][]string{{"-recoverLists", "-admin", "list"}, {"-offline", "-recoverLists", "-admin", "deny", "x.test", "exact"}, {"-offline", "-admin", "list"}, {"-checkConfig", "-checkPolicy"}} {
+		if err := run(args...); err == nil {
+			t.Fatal("accepted", args)
+		}
+	}
+	for _, cmd := range [][]string{{"add", "base", "domains", "file:feed"}, {"refresh", "base"}, {"enable", "base"}} {
+		if err := run(append([]string{"-offline", "-recoverLists", "-admin"}, cmd...)...); err != nil {
+			t.Fatal(cmd, err)
+		}
+	}
+	for _, verb := range []string{"enable-profiles", "disable", "remove"} {
+		if err := run("-offline", "-admin", verb, "base"); !errors.Is(err, policy.ErrDefaultLists) {
+			t.Fatal("expected guard", verb, err)
+		}
+	}
+	if err := run("-offline", "-recoverLists", "-admin", "disable", "base"); err == nil {
+		t.Fatal("repair allowed on healthy state")
+	}
+	verifyPolicyCopy(t, path, run)
+	verifyLivePolicyCheck(t, path, run)
+}
+
+func verifyPolicyCopy(t *testing.T, path string, run func(...string) error) {
+	t.Helper()
+	before, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = run("-checkPolicy"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(filepath.Clean(path))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("preflight modified the database", err)
+	}
+}
+
+func verifyLivePolicyCheck(t *testing.T, path string, run func(...string) error) {
+	t.Helper()
+	db, err := storage.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	m, err := policy.New(t.Context(), db, policy.Defaults(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.Execute(t.Context(), []string{"enable-profiles", "base"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = run("-checkPolicy"); !errors.Is(err, policy.ErrDefaultLists) {
+		t.Fatal("missed committed WAL change", err)
 	}
 }

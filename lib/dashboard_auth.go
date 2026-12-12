@@ -9,12 +9,14 @@ import (
 	"time"
 
 	"github.com/dryaf/dnsfilter/internal/password"
+	"github.com/dryaf/dnsfilter/internal/policy"
 )
 
 const adminCookie = "__Host-dnsfilter"
 const sessionTTL = 15 * time.Minute
 
 type session struct {
+	undo          *ruleUndo
 	ip            netip.Addr
 	expires       time.Time
 	csrf          string
@@ -185,11 +187,19 @@ func (d *dashboard) admin(w http.ResponseWriter, r *http.Request, ip netip.Addr)
 		http.Error(w, "Sign in at /admin", http.StatusUnauthorized)
 		return
 	}
+	d.adminPost(w, r, s, id)
+}
+
+func (d *dashboard) adminPost(w http.ResponseWriter, r *http.Request, s session, id string) {
 	switch r.URL.Path {
 	case "/admin/logout":
 		d.auth.logout(w, r, id)
+	case "/admin/profiles":
+		d.editProfiles(w, r, s)
+	case "/admin/diagnose", "/admin/rules":
+		d.adminView(w, r, s)
 	case "/admin/edit":
-		d.edit(w, r, s)
+		d.edit(w, r, s, id)
 	default:
 		http.NotFound(w, r)
 	}
@@ -197,7 +207,12 @@ func (d *dashboard) admin(w http.ResponseWriter, r *http.Request, ip netip.Addr)
 
 func (d *dashboard) invalidForm(w http.ResponseWriter, r *http.Request, s session) bool {
 	origin := d.proxy.Config.Dashboard.Admin.Origin
-	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	limit := int64(8192)
+	if r.URL.Path == "/admin/profiles" {
+		// Allow for CRLF normalization and form percent-encoding.
+		limit = 6*policy.MaxProfileBytes + 8192
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	return len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != origin || r.ParseForm() != nil ||
 		subtle.ConstantTimeCompare([]byte(s.csrf), []byte(r.PostForm.Get("csrf"))) != 1
 }

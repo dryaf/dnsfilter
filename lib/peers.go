@@ -74,7 +74,7 @@ func (s *peerStore) lookup(ip netip.Addr, now time.Time) *peerEntry {
 	return entry
 }
 
-func (s *peerStore) record(addr net.Addr, name string, d decision) {
+func clientAddress(addr net.Addr) netip.Addr {
 	var ip netip.Addr
 	switch a := addr.(type) {
 	case *net.UDPAddr:
@@ -82,6 +82,10 @@ func (s *peerStore) record(addr net.Addr, name string, d decision) {
 	case *net.TCPAddr:
 		ip = a.AddrPort().Addr().Unmap()
 	}
+	return ip
+}
+
+func (s *peerStore) record(ip netip.Addr, name string, d decision) {
 	if !s.cfg.dashboardAllowed(ip) {
 		return
 	}

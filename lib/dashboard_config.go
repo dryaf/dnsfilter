@@ -3,6 +3,7 @@ package lib
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -47,9 +48,12 @@ func prefixes(values []string) ([]netip.Prefix, error) {
 	for _, s := range values {
 		p, err := netip.ParsePrefix(s)
 		if err != nil || p.Addr().Is4In6() {
-			return nil, fmt.Errorf("invalid dashboard CIDR %q", s)
+			return nil, fmt.Errorf("invalid CIDR %q", s)
 		}
-		result = append(result, p.Masked())
+		if p != p.Masked() {
+			return nil, fmt.Errorf("%q has host bits set. Use %s for the network or %s/%d for one device", s, p.Masked(), p.Addr(), p.Addr().BitLen())
+		}
+		result = append(result, p)
 	}
 	return result, nil
 }
@@ -78,10 +82,10 @@ func (c *Config) validateDashboard() error {
 	d := &c.Dashboard
 	var err error
 	if d.clients, err = prefixes(d.AllowedClients); err != nil {
-		return err
+		return fmt.Errorf("allowed_clients: %w", err)
 	}
 	if d.admins, err = prefixes(d.Admin.AllowedClients); err != nil {
-		return err
+		return fmt.Errorf("admin.allowed_clients: %w", err)
 	}
 	if !d.Enabled && d.Admin.Enabled {
 		return errors.New("admin requires dashboard.enabled")
@@ -104,7 +108,46 @@ func (c *Config) validateDashboard() error {
 	if err := validateBind(d.Admin.ListenAddr, c.ListenAddr, c.MetricsAddr, d.ListenAddr); err != nil {
 		return err
 	}
-	return d.Admin.validate()
+	if err := d.Admin.validate(); err != nil {
+		return err
+	}
+	return c.validateAdminAccess()
+}
+
+func (c *Config) validateAdminAccess() error {
+	d := &c.Dashboard
+	for _, admin := range d.admins {
+		if !admin.IsSingleIP() {
+			slog.Warn("dashboard.admin.allowed_clients includes a network. Use /32 or /128 to restrict sign-in to one device")
+			break
+		}
+	}
+	// Overlapping CIDRs nest. Test the narrowest grant against the third
+	// list, including the listener address family and an explicit empty list.
+	bind := netip.MustParseAddrPort(d.Admin.ListenAddr)
+	for _, admin := range d.admins {
+		if bind.Addr().BitLen() != admin.Addr().BitLen() {
+			continue
+		}
+		for _, dns := range c.clientNetworks {
+			if !dns.Overlaps(admin) {
+				continue
+			}
+			grant := admin
+			if dns.Bits() > admin.Bits() {
+				grant = dns
+			}
+			if d.AllowedClients == nil {
+				return nil
+			}
+			for _, dashboard := range d.clients {
+				if dashboard.Overlaps(grant) {
+					return nil
+				}
+			}
+		}
+	}
+	return errors.New("no administrator can sign in. Check the DNS, dashboard and admin allowed_clients ranges and admin listener address family")
 }
 
 func (a AdminConfig) validate() error {
@@ -143,12 +186,7 @@ func (c *Config) dashboardAllowed(addr netip.Addr) bool {
 	if !d.Enabled || !addr.IsValid() || (d.AllowedClients != nil && !containsIP(d.clients, addr)) {
 		return false
 	}
-	for _, network := range c.clientNetworks {
-		if network.Contains(addr.AsSlice()) {
-			return true
-		}
-	}
-	return false
+	return containsIP(c.clientNetworks, addr)
 }
 
 func (d DashboardConfig) validateLimits() error {

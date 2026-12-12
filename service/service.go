@@ -1,3 +1,4 @@
+// Command dnsfilter serves DNS and manages the gateway policy.
 package main
 
 import (
@@ -6,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -58,9 +60,11 @@ func runMain(args []string) error {
 	wgFlag := flags.Bool("wg", false, "Set to true to require wg-quick@wg0.service")
 	hashPassword := flags.Bool("hashPassword", false, "Generate an Argon2id admin hash from one password on stdin.")
 	checkConfig := flags.Bool("checkConfig", false, "Validate configuration without starting listeners; print the listen address as JSON.")
+	checkPolicy := flags.Bool("checkPolicy", false, "Validate configuration and persisted filtering policy on a private temporary copy.")
 	checkDNS := flags.String("checkDNS", "", "Check UDP and TCP DNS at this local address and exit.")
-	admin := flags.String("admin", "", "Local command: statistics, observations, purge-observations, list, export, add, refresh, enable, disable, remove, rollback, check, rules, allow, deny, revoke. Put flags before the command.")
+	admin := flags.String("admin", "", "Local command: profiles, profile-preview FILE, profile-apply FILE REVISION SHA256, statistics, observations, purge-observations, list, export, add, refresh, enable, enable-profiles, disable, remove, rollback, check, rules, allow, deny, revoke. Put flags before the command.")
 	offline := flags.Bool("offline", false, "Run -admin with exclusive database ownership while stopped.")
+	recoverLists := flags.Bool("recoverLists", false, "Repair missing default lists with -offline -admin list, add, refresh, enable or disable.")
 	checkDB := flags.Bool("checkDatabase", false, "Check database compatibility and free space without migrating.")
 	backup := flags.String("backupDatabase", "", "Back up the stopped service's database to a new absolute path.")
 	restore := flags.String("restoreDatabase", "", "Restore the stopped service's database from an absolute backup path.")
@@ -72,7 +76,7 @@ func runMain(args []string) error {
 		return err
 	}
 	actions := 0
-	for _, selected := range []bool{*hashPassword, *admin != "", *checkConfig, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
+	for _, selected := range []bool{*hashPassword, *admin != "", *checkConfig, *checkPolicy, *checkDNS != "", *svcFlag != "", *checkDB, *backup != "", *restore != ""} {
 		if selected {
 			actions++
 		}
@@ -80,8 +84,11 @@ func runMain(args []string) error {
 	if actions > 1 {
 		return errors.New("choose only one check, database operation or service control action")
 	}
+	if *recoverLists && !*offline {
+		return errors.New("-recoverLists requires -offline -admin")
+	}
 	if *admin != "" {
-		return adminCommand(*configFile, *offline, append([]string{*admin}, flags.Args()...))
+		return adminCommand(*configFile, *offline, *recoverLists, append([]string{*admin}, flags.Args()...))
 	}
 	if *offline {
 		return errors.New("-offline requires -admin")
@@ -97,8 +104,8 @@ func runMain(args []string) error {
 	if *checkDB || *backup != "" || *restore != "" {
 		return databaseCommand(*configFile, *backup, *restore)
 	}
-	if *checkConfig {
-		return checkConfigFile(*configFile, *listenAddr)
+	if *checkConfig || *checkPolicy {
+		return checkConfigFile(*configFile, *listenAddr, *checkPolicy)
 	}
 	if *checkDNS != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -144,7 +151,7 @@ func runService(configFile, listenAddr, action string, wg bool) error {
 	return s.Run()
 }
 
-func checkConfigFile(configFile, listenAddr string) error {
+func checkConfigFile(configFile, listenAddr string, checkPolicy bool) error {
 	validated, err := lib.ConfigFromFile(configFile)
 	if err != nil {
 		return err
@@ -157,6 +164,11 @@ func checkConfigFile(configFile, listenAddr string) error {
 	}
 	result := map[string]string{"listen_addr": validated.ListenAddr}
 	if validated.Database.Enabled {
+		if checkPolicy {
+			if err := preflightPolicy(validated); err != nil {
+				return err
+			}
+		}
 		result["database_path"] = validated.Database.Path
 	}
 	if validated.Dashboard.Enabled {
@@ -252,7 +264,33 @@ func (p *program) Stop(s service.Service) error {
 	}
 }
 
-func adminCommand(file string, offline bool, args []string) (err error) {
+// Only the invoking CLI reads the operator file. The privileged service
+// receives bounded content, never an arbitrary path to open.
+func profileInput(args []string) error {
+	if len(args) < 2 || (args[0] != "profile-preview" && args[0] != "profile-apply") {
+		return nil
+	}
+	f := os.Stdin
+	if args[1] != "-" {
+		var err error
+		f, err = os.Open(args[1])
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+	}
+	data, err := io.ReadAll(io.LimitReader(f, policy.MaxProfileBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > policy.MaxProfileBytes {
+		return errors.New("profile document exceeds 64 KiB")
+	}
+	args[1] = string(data)
+	return nil
+}
+
+func adminCommand(file string, offline, recoverLists bool, args []string) (err error) {
 	cfg, err := lib.ConfigFromFile(file)
 	if err != nil {
 		return err
@@ -263,6 +301,9 @@ func adminCommand(file string, offline bool, args []string) (err error) {
 	if !cfg.Database.Enabled {
 		return errors.New("administration requires database.enabled")
 	}
+	if err = profileInput(args); err != nil {
+		return err
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	var result any
@@ -272,7 +313,7 @@ func adminCommand(file string, offline bool, args []string) (err error) {
 			return openErr
 		}
 		defer func() { err = errors.Join(err, store.Close()) }()
-		manager, startErr := policy.New(ctx, store, cfg.Blocklists, false)
+		manager, startErr := offlinePolicy(ctx, cfg, store, args[0], recoverLists)
 		if startErr != nil {
 			return startErr
 		}

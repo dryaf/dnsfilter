@@ -76,7 +76,7 @@ func TestPersonalEscapingAndAccess(t *testing.T) {
 	a := testAddress
 	queryFrom(d.proxy, a, "one.test.", false)
 	queryFrom(d.proxy, a, "two.test.", false)
-	d.peers.record(&net.UDPAddr{IP: net.ParseIP(a)}, "<script>alert(1)</script>.", decision{outcome: inferred, source: "ads", matches: []string{"ads", "family"}})
+	d.peers.record(netip.MustParseAddr(a), "<script>alert(1)</script>.", decision{outcome: inferred, source: "ads", matches: []string{"ads", "family"}})
 	body := personalRequest(d, a, "GET", "/").Body.String()
 	if strings.Contains(body, "<script>") || !strings.Contains(body, "&lt;script&gt;") || !strings.Contains(body, "Ads filter, Family filter") || !strings.Contains(body, "66.7%") {
 		t.Fatal(body)
@@ -309,7 +309,7 @@ func TestAdminSession(t *testing.T) {
 func testAdminEdit(t *testing.T, b *browser) {
 	t.Helper()
 	m := b.dash.proxy.manager.Load()
-	form := url.Values{"revision": {strconv.FormatInt(m.Settings().Revision, 10)}, "action": {"deny"}, "domain": {"block.test"}, "scope": {"suffix"}, "ttl": {"5m"}}
+	form := url.Values{"revision": {strconv.FormatInt(m.Settings().Revision, 10)}, "action": {"save-rule"}, "decision": {"deny"}, "domain": {"block.test"}, "scope": {"suffix"}, "ttl": {"5m"}}
 	b.origin = "https://wrong.test"
 	b.expect(t, "/admin/edit", form, 403)
 	b.origin = testOrigin
@@ -318,7 +318,7 @@ func testAdminEdit(t *testing.T, b *browser) {
 	b.expect(t, "/admin", nil, 200)
 	b.expect(t, "/admin/edit", form, 303)
 	b.expect(t, "/admin/edit", form, 409)
-	if body := b.expect(t, "/admin/rules?domain=child.block.test", nil, 200); !strings.Contains(body, "deny by custom rule") {
+	if body := b.expect(t, "/admin/rules", url.Values{"domain": {"child.block.test"}}, 200); !strings.Contains(body, "deny by custom rule") {
 		t.Fatal(body)
 	}
 	form.Set("revision", strconv.FormatInt(m.Settings().Revision, 10))

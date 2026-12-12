@@ -47,6 +47,27 @@ func snapshot(ctx context.Context, db *sql.DB, dest string) error {
 	return os.Link(name, dest)
 }
 
+// CopyForCheck snapshots committed state for a dry run, including live WAL
+// records. A new gateway has no source file and starts with an empty copy.
+func CopyForCheck(ctx context.Context, path, dest string) (err error) {
+	if err = Check(ctx, path); err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || info.Size() == 0 {
+		return err
+	}
+	db, err := connect(path, true)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	return snapshot(ctx, db, dest)
+}
+
 // Backup requires a stopped service. The database and configuration can then
 // be rolled back to the same point without losing intervening writes.
 func Backup(ctx context.Context, path, dest string) (err error) {

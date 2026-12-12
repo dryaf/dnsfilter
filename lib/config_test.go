@@ -14,6 +14,8 @@ import (
 func TestConfigRejectsUnusableConfigurations(t *testing.T) {
 	base := "listen_addr: 127.0.0.1:0\nresolver_unfiltered:\n  addr: 127.0.0.1:853\n"
 	for name, config := range map[string]string{
+		"profiles without storage":     base + "profiles: {enabled: true}\n",
+		"unknown profiles key":         base + "profiles: {enable: true}\n",
 		"unknown database key":         base + "database: {enabled: true, cleanup: 1h}\n",
 		"duplicate database flag":      base + "database: {enabled: true, enabled: false}\n",
 		"relative database":            base + "database: {enabled: true, path: file.db}\n",
@@ -213,5 +215,74 @@ dashboard:
 		if _, err := read(bad); err == nil {
 			t.Error("accepted invalid dashboard YAML", bad)
 		}
+	}
+}
+
+func TestAccessConfigSafety(t *testing.T) {
+	const base = `listen_addr: 127.0.0.1:53
+resolver_unfiltered: {addr: '127.0.0.1:53'}
+database: {enabled: true}
+allowed_clients: [10.99.0.0/24]
+dashboard:
+  enabled: true
+  listen_addr: 10.99.0.1:80
+  allowed_clients: [10.99.0.0/26]
+  admin:
+    enabled: true
+    allowed_clients: [10.99.0.2/32]
+    listen_addr: 10.99.0.1:8443
+    origin: https://admin.example.test:8443
+    password_hash_file: /admin.hash
+    tls_key_file: /admin.key
+    tls_cert_file: /admin.crt
+`
+	path := filepath.Join(t.TempDir(), "vpn.yml")
+	check := func(raw string) error {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := ConfigFromFile(path)
+		if err != nil {
+			return err
+		}
+		return cfg.Validate()
+	}
+	if err := check(base); err != nil {
+		t.Fatal(err)
+	}
+	for _, cidr := range []string{"10.99.0.0/24", "10.99.0.0/26", "10.99.0.2/32"} {
+		for _, replacement := range []string{"null", "", "[null]", "[10.99.0.2/24]", "[]", "[10.23.0.0/16]"} {
+			if err := check(strings.Replace(base, "["+cidr+"]", replacement, 1)); err == nil {
+				t.Errorf("accepted %q for %s", replacement, cidr)
+			}
+		}
+	}
+	for _, suffix := range []string{"---\nallowed_clients: []\n", "---\n", "---\ninvalid["} {
+		if err := check(base + suffix); err == nil {
+			t.Fatal("accepted additional document")
+		}
+	}
+	if err := check(strings.Replace(base, "10.99.0.2/32", "10.99.0.80/32", 1)); err == nil {
+		t.Fatal("admin outside web ACL")
+	}
+	if err := check(strings.Replace(base, "10.99.0.2/32", "10.99.0.0/24", 1)); err != nil {
+		t.Fatal("valid intersection", err)
+	}
+	if _, err := prefixes([]string{"fd00::1/64"}); err == nil {
+		t.Fatal("IPv6 host bits accepted")
+	}
+}
+
+func TestShippedAccessDefaults(t *testing.T) {
+	cfg, err := ConfigFromFile("../config.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Whitelist) != 0 || len(cfg.AllowedClients) != 0 || cfg.Dashboard.Enabled || cfg.Dashboard.Admin.Enabled {
+		t.Fatal("shipped config grants access or bypasses filtering")
 	}
 }

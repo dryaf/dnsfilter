@@ -106,30 +106,52 @@ type key struct {
 
 // Rule identifies a custom exception or block.
 type Rule struct {
-	Domain  string `json:"domain"`
-	Scope   string `json:"scope"`
-	Action  string `json:"action"`
-	Expires int64  `json:"expires_unix,omitempty"`
+	Domain  string `json:"domain" yaml:"domain"`
+	Scope   string `json:"scope" yaml:"scope"`
+	Action  string `json:"action" yaml:"action"`
+	Expires int64  `json:"expires_unix,omitempty" yaml:"expires_unix,omitempty"`
 }
 
 // Decision is valid until Expires, or indefinitely when it is zero.
 type Decision struct {
-	Custom  bool     `json:"custom,omitempty"`
-	Action  string   `json:"action"`
-	Expires int64    `json:"expires_unix,omitempty"`
-	Sources []string `json:"sources,omitempty"`
+	Winner      Rule     `json:"-"`
+	ProfileRule bool     `json:"profile_rule,omitempty"`
+	Custom      bool     `json:"custom,omitempty"`
+	Action      string   `json:"action"`
+	Expires     int64    `json:"expires_unix,omitempty"`
+	Sources     []string `json:"sources,omitempty"`
 }
 
 // Snapshot is immutable once published. Reads require no lock or storage access.
 type Snapshot struct {
 	Generation uint64
+	profiles   *profileIndex
 	rules      map[key]Rule
-	lists      map[key][]string
+	lists      listIndex
+}
+
+// Keep membership and default scope together across partial snapshot rebuilds.
+type listIndex struct {
+	members  map[key][]string
+	defaults map[string]bool
+}
+
+func (idx listIndex) selected(sel Selection) map[string]bool {
+	if sel.lists != nil {
+		return sel.lists
+	}
+	return idx.defaults
 }
 
 // Match applies exact rules, then the most specific applicable suffix rule,
 // then all contributing lists. DNS queries may also contain service labels.
 func (s *Snapshot) Match(name string, public bool, now int64) Decision {
+	return s.MatchProfile(name, public, now, Selection{})
+}
+
+// MatchProfile evaluates global custom rules before any profile rule, even
+// when a profile rule has a more specific domain. Only selected lists count.
+func (s *Snapshot) MatchProfile(name string, public bool, now int64, sel Selection) Decision {
 	if s == nil {
 		return Decision{}
 	}
@@ -144,12 +166,17 @@ func (s *Snapshot) Match(name string, public bool, now int64) Decision {
 		}
 	}
 	var result Decision
+	var local Rule
+	selected := s.lists.selected(sel)
 	for k := (key{name, false}); k.Name != ""; {
-		if r, ok := s.rules[k]; ok && !result.Custom && (r.Expires == 0 || r.Expires > now) {
-			result = Decision{Custom: true, Action: r.Action, Expires: r.Expires, Sources: result.Sources}
+		if result.Winner.Action == "" {
+			result.Winner = activeRule(s.rules, k, now)
+		}
+		if local.Action == "" {
+			local = activeRule(sel.rules, k, now)
 		}
 		if public {
-			result.addSources(s.lists[k])
+			result.addSources(s.lists.members[k], selected)
 		}
 		if !k.Suffix {
 			k.Suffix = true
@@ -157,15 +184,31 @@ func (s *Snapshot) Match(name string, public bool, now int64) Decision {
 			_, k.Name, _ = strings.Cut(k.Name, ".")
 		}
 	}
-	if !result.Custom && len(result.Sources) > 0 {
+	if result.Winner.Action == "" && local.Action != "" {
+		result.Winner = local
+		result.ProfileRule = true
+	}
+	if result.Winner.Action != "" {
+		result.Custom = true
+		result.Action = result.Winner.Action
+		result.Expires = result.Winner.Expires
+	} else if len(result.Sources) > 0 {
 		result.Action = "deny"
 	}
 	return result
 }
 
-func (d *Decision) addSources(ids []string) {
+func activeRule(rules map[key]Rule, k key, now int64) Rule {
+	r := rules[k]
+	if r.Expires != 0 && r.Expires <= now {
+		return Rule{}
+	}
+	return r
+}
+
+func (d *Decision) addSources(ids []string, selected map[string]bool) {
 	for _, id := range ids {
-		if !slices.Contains(d.Sources, id) {
+		if selected[id] && !slices.Contains(d.Sources, id) {
 			d.Sources = append(d.Sources, id)
 		}
 	}

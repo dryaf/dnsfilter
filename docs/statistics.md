@@ -13,13 +13,13 @@ The proxy keeps the existing DNS answer selection order. The selected reply and 
 | Ordinary | Includes normal answers, plain NXDOMAIN, NODATA, unfiltered zero addresses and successful whitelist responses. |
 | Failure | Includes timeouts, malformed or incomplete upstream replies, failed resolution without a confirmed block and a refused local rewrite of a signed exchange. |
 
-Only the winning reason contributes to the hourly count. Direct custom denies take precedence over lists. Exact list matches precede suffix matches, more specific suffixes come first and list IDs break ties in alphabetical order. The decision retains contributing sources for explanation. A local block of a CNAME target takes precedence over upstream attribution. For an upstream block, the selected filtering resolver supplies the evidence. The family resolver, including Cloudflare `1.1.1.3`, uses the label **Family filter**. Its role alone cannot establish which category triggered the block.
+Only the winning reason contributes to the hourly count. Global custom rules precede [profile rules](profiles.md), which precede selected lists. Profile denies use the generic source `profile-rule` without identifying the assigned network. Exact list matches precede suffix matches, more specific suffixes come first and list IDs break ties in alphabetical order. The decision retains contributing sources for explanation. A local block of a CNAME target takes precedence over upstream attribution. For an upstream block, the selected filtering resolver supplies the evidence. The family resolver, including Cloudflare `1.1.1.3`, uses the label **Family filter**. Its role alone cannot establish which category triggered the block.
 
 Each admitted, valid DNS query contributes one request. A cached reply and a separate TCP retry each count again. Resolver fan-out, cookie retries, rejected clients, malformed questions, loopback root NS readiness probes and HTTP requests add nothing to these counters. The readiness exclusion covers loopback IN NS requests for `.`. Counters are process-wide. Only the optional personal dashboard keeps per-address history, in memory.
 
 ## Enable optional storage
 
-Merge these settings into your existing `config.yml`. This example enables only anonymous hourly counts. For an existing installation, [back up the database and configuration](../README.md#database-checks-and-recovery) first. Startup or an offline admin operation migrates an older database to schema 4 in v0.5.0. Restoring an older binary requires the compatible snapshot.
+Merge these settings into your existing `config.yml`. This example enables only anonymous hourly counts. For an existing installation, [back up the database and configuration](../README.md#database-checks-and-recovery) first. Startup or an offline admin operation migrates an older database to schema 6 in v0.6.0. Restoring an older binary requires the compatible snapshot.
 
 ```yaml
 database:

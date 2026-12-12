@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -162,17 +163,17 @@ func TestOneReasonForMultipleMatches(t *testing.T) {
 	h := setupPolicy(t)
 	h.edit("deny ad.test exact")
 	q := new(dns.Msg).SetQuestion("ad.test.", dns.TypeA)
-	msg, err := h.filter.resolve(t.Context(), q, slog.Default(), true)
+	msg, err := h.filter.resolve(t.Context(), q, slog.Default(), true, netip.Addr{})
 	if err != nil || msg.decision.source != "custom" || strings.Join(msg.decision.matches, ",") != "custom,list:ads" {
 		t.Fatalf("local attribution %+v %v", msg.decision, err)
 	}
 	pair := []resolveResult{{msg: negative(q, 15)}, {msg: negative(q, 17)}}
-	got := h.filter.selected(pair, 0).decision
+	got := selected(pair, 0, "malware").decision
 	if got.ede != 15 || got.source != "malware" || strings.Join(got.matches, ",") != "malware,ads" {
 		t.Fatalf("upstream attribution %+v", got)
 	}
 	pair[0].msg = negative(q, 0)
-	if got = h.filter.selected(pair, 0).decision; got.outcome != ordinary {
+	if got = selected(pair, 0, "malware").decision; got.outcome != ordinary {
 		t.Fatalf("unselected EDE: %+v", got)
 	}
 }

@@ -1,6 +1,6 @@
 # dnsfilter roadmap for WireGuard gateways
 
-**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 and v0.4.0 are tagged locally. The v0.5.0 dashboard and administration milestone is implemented in this checkout. v0.6.0 remains a proposal.
+**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 through v0.5.0 are tagged locally. The v0.6.0 network profiles milestone is implemented in this checkout.
 
 The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer in the configured VPN range gets DNS filtering and a private page automatically. An administrator can identify the rule responsible for a block, correct a false positive, update lists and check service health. Existing installations can keep using upstream filtering without a database or web listener.
 
@@ -19,7 +19,7 @@ Use each release as a deployable increment. The first useful local filtering rel
 
 ## How a lookup should work
 
-1. Check DNS access before recording any client activity. Normalize the socket address with `netip.Addr.Unmap()`. Take one immutable snapshot of the current rules and select the effective profile. Use one default profile until v0.6.0.
+1. Check DNS access before recording any client activity. Normalize the socket address with `netip.Addr.Unmap()`. Take one immutable snapshot of the current rules and select the effective profile. Use the gateway default whenever routing is disabled or no profile applies.
 2. Honor the existing exact, case-insensitive whitelist. A match uses the unfiltered resolver and its own cache scope. Preserve the existing failure behavior. A whitelist outage returns SERVFAIL.
 3. Apply active custom rules and local lists before the shared answer cache. A local block ends the lookup without contacting an upstream. Generate the response for this request and keep it out of the shared answer cache.
 4. For other queries, check the DNS cache, then run the selected upstream strategy on a miss. Keep DNSSEC, EDNS, cookie handling, UDP limits and TCP fallback intact. Check returned CNAME targets against local policy before serving fresh or cached answers.
@@ -197,6 +197,8 @@ Use [Argon2id password hashes](https://cheatsheetseries.owasp.org/cheatsheets/Pa
 
 ## v0.6.0 — Filtering profiles by network
 
+See the [profile operator guide](profiles.md) for the policy document, preview and rollback workflow. [Schema 5](../internal/storage/migrations/005_profiles.sql) persists profiles and assignments. [Schema 6](../internal/storage/migrations/006_list_scope.sql) separates default list membership from availability to profiles. The [profile selector](../internal/policy/profiles.go) and [DNS lookup plan](../lib/policy.go) use one snapshot per request. YAML controls the routing switch. The CLI and authenticated dashboard share the same validation and apply operation.
+
 - Give every admitted peer the default policy automatically. Add optional CIDR assignments for groups such as family devices or work devices. A single address can use a /32 or /128 override.
 - Select the longest matching prefix for the normalized client IP. Reject duplicate conflicting assignments, unknown profiles, missing resolver dependencies and invalid rule references. Profile selection never grants DNS or administrative access.
 - Start with profile-specific primary resolver selection, ad mode, enabled list IDs and custom rules. Preserve the global YAML whitelist and global administrative restrictions. Resolve profile rules only after global rules. Show the effective policy and winning rule in diagnostics.
@@ -207,7 +209,7 @@ Use [Argon2id password hashes](https://cheatsheetseries.owasp.org/cheatsheets/Pa
 
 ## Example configuration for this gateway
 
-The following is an illustrative overlay for the v0.5.0 schema. Preload and enable the preset in upstream mode before using hybrid mode. Keep the existing resolver definitions. Do not apply it to v0.1.x through v0.4.0. The v0.4.0 configuration supports the statistics and retention sections and excludes the dashboard section. The v0.2.0 and v0.3.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. Replace the broad private ranges in the current [sample](../config.yml) before enabling inheritance.
+The following is an illustrative overlay for the v0.5.0 and v0.6.0 configurations. To add routing in v0.6.0, follow the [profiles guide](profiles.md). Preload and enable the preset in upstream mode before using hybrid mode. Keep the existing resolver definitions. Do not apply it to v0.1.x through v0.4.0. The v0.4.0 configuration supports the statistics and retention sections and excludes the dashboard section. The v0.2.0 and v0.3.0 database section accepts only `enabled`, `path` and `cleanup_interval`. The example assumes `10.99.0.0/24` and an administrator at `10.99.0.2`. Confirm both against the actual VPN. The [sample](../config.yml) allows DNS from loopback only. Set the actual VPN range before enabling inheritance.
 
 ```yaml
 listen_addr: 0.0.0.0:53
@@ -255,7 +257,7 @@ dashboard:
     tls_key_file: /etc/dnsfilter/admin.key
 ```
 
-**Ownership** — YAML controls listeners, credentials, CIDRs, resolver endpoints, feature flags, filtering mode and resource limits. SQLite owns runtime list selections, imported revisions, operator rules and preferences. Seed presets populate a new database once. Reapplying YAML cannot recreate a removed preset. Keep `dashboard` and `blocklists` as the section names. The earlier `block_page` and `adblock` examples were sketches.
+**Ownership** — YAML controls listeners, credentials, CIDRs, resolver endpoints, feature flags, filtering mode and resource limits. SQLite owns runtime list selections, imported revisions, operator rules, preferences, profiles and assignments. Seed presets populate a new database once. Reapplying YAML cannot recreate a removed preset. Keep `dashboard` and `blocklists` as the section names. The earlier `block_page` and `adblock` examples were sketches.
 
 **Compatibility** — Omitted sections preserve existing upstream-only filtering. Require storage for managed lists, persisted statistics, administration and profiles. A personal page alone can use memory. Reject an enabled admin area without the dashboard, TLS files or admin CIDRs. Validate syntax and required settings in `-checkConfig`, then verify live file readability under the service identity before activation.
 

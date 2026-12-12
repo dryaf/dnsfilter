@@ -45,12 +45,17 @@ var dashboardTemplates = template.Must(template.New("pages").Funcs(template.Func
 }).ParseFS(pages, "web/*.html"))
 
 func renderPage(w http.ResponseWriter, page string, data any) {
+	renderStatus(w, page, data, http.StatusOK)
+}
+
+func renderStatus(w http.ResponseWriter, page string, data any, status int) {
 	var body bytes.Buffer
 	if err := dashboardTemplates.ExecuteTemplate(&body, page, data); err != nil {
 		http.Error(w, "Unable to render page", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
 	_, _ = w.Write(body.Bytes())
 }
 
@@ -268,10 +273,15 @@ func validRoute(w http.ResponseWriter, r *http.Request, admin bool) bool {
 	valid := path == "/admin" || path == "/style.css"
 	if admin {
 		switch path {
-		case "/admin/login", "/admin/logout", "/admin/edit":
+		case "/admin/profiles", "/admin/rules":
+			valid = true
+			if r.Method == http.MethodPost {
+				method = http.MethodPost
+			}
+		case "/admin/login", "/admin/logout", "/admin/edit", "/admin/diagnose":
 			valid = true
 			method = http.MethodPost
-		case "/admin/lists", "/admin/rules", "/admin/diagnostics":
+		case "/admin/lists", "/admin/diagnostics":
 			valid = true
 		}
 	} else if path == "/" {

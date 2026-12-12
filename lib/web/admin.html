@@ -12,9 +12,11 @@
 <a href="/admin" {{if eq .Tab ""}}aria-current="page"{{end}}>Overview</a>
 <a href="/admin/lists" {{if eq .Tab "/lists"}}aria-current="page"{{end}}>Lists</a>
 <a href="/admin/rules" {{if eq .Tab "/rules"}}aria-current="page"{{end}}>Rules</a>
+<a href="/admin/profiles" {{if eq .Tab "/profiles"}}aria-current="page"{{end}}>Profiles</a>
 <a href="/admin/diagnostics" {{if eq .Tab "/diagnostics"}}aria-current="page"{{end}}>Diagnostics</a>
 </nav>
 {{if .Preview}}{{template "preview" .}}
+{{else if eq .Tab "/profiles"}}{{template "profiles" .}}
 {{else if eq .Tab "/rules"}}{{template "rules" .}}
 {{else if eq .Tab "/diagnostics"}}{{template "diagnostics" .}}
 {{else if eq .Tab "/lists"}}{{template "lists" .}}
@@ -26,22 +28,29 @@
 <div>Inferred blocks<strong>{{.Stats.Inferred}}</strong></div><div>Active dashboard peers<strong>{{.Clients}}</strong></div></div>
 <section><h2>Service health</h2><p>{{.CacheHits}} cache hits ({{printf "%.1f" .CacheRate}}%) · {{.Stats.Failures}} resolution failures · {{printf "%.1f" .Stats.Percentage}}% confirmed blocks</p>
 <p>SQLite schema {{.Database.SchemaVersion}} · {{.Database.WriteFailures}} write failures · {{.Database.MaintenanceFailures}} maintenance failures</p></section>
-<section><h2>List freshness</h2>{{range .Sources}}<p><b>{{.Name}}</b> · {{if .Enabled}}Enabled{{else}}Disabled{{end}} · {{if .Stale}}Needs update{{else}}Current{{end}} · Last success {{stamp .Success}}</p>{{else}}<p>No sources configured.</p>{{end}}</section>
+<section><h2>List freshness</h2>{{range .Sources}}<p><b>{{.Name}}</b> · {{template "scope" .}} · {{if .Stale}}Needs update{{else}}Current{{end}} · Last success {{stamp .Success}}</p>{{else}}<p>No sources configured.</p>{{end}}</section>
 {{if .Hours}}<section><h2>Hourly statistics</h2><p>Most recent {{.HistoryRows}} aggregate rows, including the current hour.</p>
 <div class="scroll"><table><thead><tr><th>Hour</th><th>Outcome</th><th>Source</th><th>Count</th></tr></thead>
 <tbody>{{range .Hours}}<tr><td>{{stamp .Start}}</td><td>{{.Outcome}}</td><td>{{.Label}}</td><td>{{.Count}}</td></tr>{{end}}</tbody></table></div></section>{{end}}{{end}}
 
 {{define "lists"}}<div class="heading"><div><h1>Blocklists</h1><p>{{.Mode}} mode · Policy revision {{.Revision}} · Register new sources with the local CLI.</p></div></div>
-{{range .Sources}}<section><h2>{{.Name}} <span class="tag">{{if .Enabled}}Enabled{{else}}Disabled{{end}}</span></h2>
+<p>Enabled lists refresh automatically. Default lists apply to all clients using the gateway’s local or hybrid policy. Choose <b>Profiles only</b> to limit a feed to profiles that explicitly select it.</p>
+{{range .Sources}}<section><h2>{{.Name}} <span class="tag">{{template "scope" .}}</span></h2>
 <p>{{.Entries}} entries · {{.Format}} · Revision {{.Active}} · Last success {{stamp .Success}} · Next check {{stamp .Next}}</p>
 {{if .LastError}}<p>{{.LastError}}</p>{{end}}
 <form class="row" method="post" action="/admin/edit">{{template "fields" $}}<input type="hidden" name="name" value="{{.Name}}">
 <button name="action" value="preview">Preview refresh</button>
-{{if .Enabled}}<button class="secondary" name="action" value="disable">Disable</button>{{else if .Active}}<button class="secondary" name="action" value="enable">Enable</button>{{end}}
+{{if .Active}}
+{{if or (not .Enabled) .ProfilesOnly}}<button class="secondary" name="action" value="enable">Enable for default policy</button>{{end}}
+{{if or (not .Enabled) (not .ProfilesOnly)}}<button class="secondary" name="action" value="enable-profiles">Enable for profiles only</button>{{end}}
+{{end}}
+{{if .Enabled}}<button class="secondary" name="action" value="disable">Disable</button>{{end}}
 {{if .Previous}}<button class="secondary" name="action" value="rollback">Restore revision {{.Previous}}</button>{{end}}</form></section>
 {{else}}<section>No sources configured.</section>{{end}}
 <section><h2>Update history</h2>{{if .Jobs}}<div class="scroll"><table><thead><tr><th>Checked</th><th>Source</th><th>Outcome</th><th>Entries</th></tr></thead><tbody>
 {{range .Jobs}}<tr><td>{{stamp .Checked}}</td><td>{{.Source}}</td><td>{{.Outcome}}</td><td>{{.Entries}}</td></tr>{{end}}</tbody></table></div>{{else}}<p>No retained updates.</p>{{end}}</section>{{end}}
+
+{{define "scope"}}{{if not .Enabled}}Disabled{{else if .ProfilesOnly}}Profiles only{{else}}Default policy{{end}}{{end}}
 
 {{define "preview"}}<section><h1>Review {{.Preview.Name}}</h1>
 <p>{{.Preview.Before}} → {{.Preview.After}} entries · {{.Preview.Added}} added · {{.Preview.Removed}} removed</p>
@@ -49,21 +58,29 @@
 <form class="row" action="/admin/edit" method="post">{{template "fields" .}}<input type="hidden" name="name" value="{{.Preview.Name}}"><input type="hidden" name="checksum" value="{{.Preview.Checksum}}">
 <button name="action" value="refresh">Approve refresh</button><a href="/admin/lists">Cancel</a></form></section>{{end}}
 
-{{define "rules"}}<div class="heading"><div><h1>DNS rules</h1><p>Check local policy without sending a DNS request.</p></div></div>
-<section><h2>Check a domain</h2><form class="row" action="/admin/rules" method="get">
-<label>Domain<input name="domain" value="{{.Domain}}" placeholder="example.org" required></label><button>Check policy</button></form>
+{{define "rules"}}<div class="heading"><div><h1>DNS rules</h1><p>Check the default policy without sending a DNS request. Use <a href="/admin/diagnostics">Diagnostics</a> for network profiles.</p></div></div>
+{{with .Undo}}<section class="note"><h2 role="status">Global rule {{if eq .Change.Action "revoke"}}removed{{else}}saved{{end}}</h2>
+<p>{{.Change.Domain}} · {{.Change.Scope}}{{if ne .Change.Action "revoke"}} · {{.Change.Action}} · {{if .Change.Expires}}Until {{stamp .Change.Expires}}{{else}}Permanent{{end}}{{end}}</p>
+<form class="row" action="/admin/edit" method="post">{{template "fields" $}}<button name="action" value="undo-rule" class="secondary">Undo last change</button></form></section>{{end}}
+<section><h2>Check a domain</h2><form class="row" action="/admin/rules" method="post">{{template "fields" .}}
+<label>Domain<input name="domain" value="{{.Domain}}" autocomplete="off" spellcheck="false" placeholder="example.org" required></label><button>Check policy</button></form>
+{{if .CheckProblem}}<p class="problem" role="alert">{{.CheckProblem}}</p>{{end}}
 {{if .Domain}}<p><b>{{.Domain}}</b> · {{if .Whitelisted}}YAML whitelist uses the unfiltered resolver.{{else if .Match.Action}}{{.Match.Action}}{{if .Match.Custom}} by custom rule{{end}}{{if .Match.Sources}} · Matching lists {{join .Match.Sources ", "}}{{end}}{{if .Match.Expires}} · Expires {{stamp .Match.Expires}}{{end}}{{else}}No local match. Upstream filters may still block this name.{{end}}</p>{{end}}</section>
-<section><h2>Add a rule</h2><p>Allow skips ad filtering and keeps primary protection. The YAML whitelist bypasses all filters. Suffix includes the domain and its subdomains.</p>
+<section><h2>Add a global rule</h2><p><b>Applies to all clients, including every profile.</b> Global rules take priority over profile rules. Allow skips ad filtering and keeps the primary resolver. The YAML whitelist always wins.</p>
+{{if .RuleProblem}}<p class="problem" role="alert">{{.RuleProblem}}</p>{{end}}
 <form class="row" method="post" action="/admin/edit">{{template "fields" .}}
-<label>Domain<input name="domain" required value="{{.Domain}}"></label>
-<label>Scope<select name="scope"><option value="exact">Exact</option><option value="suffix">Suffix</option></select></label>
-<label>Duration (optional)<input name="ttl" placeholder="1h or 30m"></label>
-<button name="action" value="allow">Allow</button><button name="action" value="deny" class="secondary">Deny</button></form></section>
+<label>Domain<input name="domain" autocomplete="off" spellcheck="false" required value="{{.RuleDomain}}"></label>
+<label>Action<select name="decision" required><option value="">Choose action</option><option value="allow" {{if eq .Decision "allow"}}selected{{end}}>Allow</option><option value="deny" {{if eq .Decision "deny"}}selected{{end}}>Block</option></select></label>
+<label>Scope<select name="scope"><option value="exact">This domain only</option><option value="suffix" {{if eq .Scope "suffix"}}selected{{end}}>Include subdomains</option></select></label>
+<label>Duration<input name="ttl" value="{{.TTL}}" placeholder="15m or 1h" autocomplete="off"></label>
+<label class="check"><input type="checkbox" name="permanent" value="yes" {{if .Permanent}}checked{{end}}> Permanent (ignore duration)</label>
+<button name="action" value="save-rule">Save global rule</button></form></section>
 <section><h2>Active rules</h2>{{range .Rules}}<form class="rule" method="post" action="/admin/edit">{{template "fields" $}}
 <input type="hidden" name="domain" value="{{.Domain}}"><input type="hidden" name="scope" value="{{.Scope}}">
 <div><b>{{.Domain}}</b> · {{.Action}} · {{.Scope}}{{if .Expires}} · Until {{stamp .Expires}}{{end}}</div><button name="action" value="revoke" class="secondary">Revoke</button></form>{{else}}<p>No active rules.</p>{{end}}</section>{{end}}
 
 {{define "diagnostics"}}<div class="heading"><div><h1>Diagnostics</h1><p>Service state and aggregate evidence</p></div></div>
+{{template "diagnose" .}}
 <section><h2>Resolvers</h2>{{range $name,$r:=.Resolvers}}<p><b>{{$name}}</b> · {{$r.Protocol}} · {{$r.State}} · {{stamp $r.Checked}}</p>{{end}}</section>
 <section><h2>Storage and updates</h2><p>Last successful maintenance {{stamp .Database.LastMaintenance}} · {{.Database.FreeBytes}} bytes free</p>
 <p>{{.Stats.QueueDrops}} queue drops · {{.Stats.WriteDrops}} dropped writes · {{.Stats.FlushErrors}} flush errors</p>

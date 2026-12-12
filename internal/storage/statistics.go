@@ -201,6 +201,8 @@ func DisplaySource(role string) string {
 		return "Malware filter"
 	case "ads":
 		return "Ads filter"
+	case "profile-rule":
+		return "Profile rule"
 	case "custom":
 		return "Custom rule"
 	default:

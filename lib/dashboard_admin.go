@@ -38,6 +38,8 @@ func (c *Config) resolverStatus() map[string]resolverStatus {
 
 type adminPage struct {
 	policy.Settings
+	profilePage
+	rulePage
 	CSRF, Tab, Mode string
 	Clients         int
 	Stats           DecisionMetrics
@@ -79,26 +81,20 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 		v.Sources = m.Sources()
 		v.Jobs, err = d.db.Updates(ctx, d.proxy.now(), v.HistoryRows)
 	case "/rules":
-		v.Rules = m.Rules()
-		if raw := r.URL.Query().Get("domain"); raw != "" {
-			v.Domain, err = policy.Canonical(raw)
-			if err != nil {
-				http.Error(w, "Enter a valid domain with at least two labels.", http.StatusBadRequest)
+		d.rules(w, r, s, v)
+		return
+	case "/profiles":
+		d.profileEditor(&v)
+		v.Document, err = m.Snapshot().Profiles().YAML()
+	case "/diagnostics", "/diagnose":
+		v.Tab = "/diagnostics"
+		if r.Method == http.MethodPost {
+			if err := d.diagnose(r, &v); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			plan := d.proxy.plan(v.Domain)
-			v.Match, v.Whitelisted = plan.decision, plan.whitelist
 		}
-	case "/diagnostics":
-		v.Resolvers = d.proxy.Config.resolverStatus()
-		v.Sources = m.Sources()
-		v.Database = d.db.Metrics()
-		v.Stats = d.proxy.reporting.metrics()
-		v.ObservationMode = d.proxy.Config.Statistics.UpstreamObservations
-		if v.ObservationMode {
-			v.Observations, err = d.db.Observations(ctx, d.proxy.now())
-			v.Observations = v.Observations[:min(len(v.Observations), v.HistoryRows)]
-		}
+		err = d.diagnostics(ctx, &v)
 	default:
 		http.NotFound(w, r)
 		return
@@ -110,7 +106,7 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 	renderPage(w, "admin", v)
 }
 
-func (d *dashboard) edit(w http.ResponseWriter, r *http.Request, s session) {
+func (d *dashboard) edit(w http.ResponseWriter, r *http.Request, s session, id string) {
 	expected, err := strconv.ParseInt(r.PostForm.Get("revision"), 10, 64)
 	if err != nil || expected <= 0 {
 		http.Error(w, "Missing revision", http.StatusBadRequest)
@@ -124,18 +120,14 @@ func (d *dashboard) edit(w http.ResponseWriter, r *http.Request, s session) {
 	case "preview", "refresh":
 		d.updateList(w, r, s, expected)
 		return
-	case "enable", "disable", "rollback":
+	case "enable", "enable-profiles", "disable", "rollback":
 		err = m.Edit(r.Context(), expected, []string{action, name})
 	case "history":
 		target = "/admin/diagnostics"
 		err = m.Edit(r.Context(), expected, []string{action, r.PostForm.Get("rows")})
-	case "allow", "deny", "revoke":
-		args := []string{action, r.PostForm.Get("domain"), r.PostForm.Get("scope")}
-		if ttl := r.PostForm.Get("ttl"); ttl != "" {
-			args = append(args, ttl)
-		}
-		target = "/admin/rules"
-		err = m.Edit(r.Context(), expected, args)
+	case "save-rule", "revoke", "undo-rule":
+		d.editRule(w, r, s, id, expected)
+		return
 	default:
 		http.Error(w, "Unknown edit", http.StatusBadRequest)
 		return
@@ -176,9 +168,29 @@ func (d *dashboard) updateList(w http.ResponseWriter, r *http.Request, s session
 }
 
 func editError(w http.ResponseWriter, err error) {
+	if errors.Is(err, policy.ErrDefaultLists) {
+		http.Error(w, "Keep at least one default list active. Enable another default list before changing this one.", http.StatusUnprocessableEntity)
+		return
+	}
 	if errors.Is(err, policy.ErrConflict) {
 		http.Error(w, "The policy or source changed. Reload the page and review again.", http.StatusConflict)
 		return
 	}
-	http.Error(w, "Change rejected. Check the input, rule conflicts and source availability. Keep at least one active list in local or hybrid mode.", http.StatusUnprocessableEntity)
+	http.Error(w, "Change rejected. Check input, rule conflicts and list references. Keep at least one active default list in local or hybrid mode.", http.StatusUnprocessableEntity)
+}
+
+func (d *dashboard) diagnostics(ctx context.Context, v *adminPage) error {
+	v.Resolvers = d.proxy.Config.resolverStatus()
+	v.Sources = d.proxy.manager.Load().Sources()
+	v.Database = d.db.Metrics()
+	v.Stats = d.proxy.reporting.metrics()
+	v.ObservationMode = d.proxy.Config.Statistics.UpstreamObservations
+	if v.ObservationMode {
+		observations, err := d.db.Observations(ctx, d.proxy.now())
+		if err != nil {
+			return err
+		}
+		v.Observations = observations[:min(len(observations), v.HistoryRows)]
+	}
+	return nil
 }

@@ -40,7 +40,9 @@ func (d *decision) match(source string) {
 
 func localDecision(d policy.Decision) decision {
 	result := decision{outcome: confirmed}
-	if d.Custom {
+	if d.ProfileRule {
+		result.match("profile-rule")
+	} else if d.Custom {
 		result.match("custom")
 	}
 	for _, id := range d.Sources {
@@ -80,20 +82,15 @@ func unspecified(msg *dns.Msg) bool {
 	return false
 }
 
-func (p *DNSFilter) primaryRole() string {
-	switch {
-	case p.Config.FilterPorn:
-		return "family"
-	case p.Config.FilterMalware:
+func (p *DNSFilter) primaryRole(primary string) string {
+	if primary == "malware" {
 		if r := p.Config.Resolvers["resolver_anti_malware"]; r != nil {
 			if ip, _, _ := net.SplitHostPort(r.Addr); ip == "1.1.1.3" {
 				return "family"
 			}
 		}
-		return "malware"
-	default:
-		return "unfiltered"
 	}
+	return primary
 }
 
 func classify(msg *dns.Msg, role string) decision {
@@ -120,10 +117,10 @@ func classify(msg *dns.Msg, role string) decision {
 
 // Only the selected filtering answer can confirm an upstream block. Keep
 // evidence from other matching roles for explanation without counting twice.
-func (p *DNSFilter) selected(results []resolveResult, selected int) resolution {
+func selected(results []resolveResult, selected int, primary string) resolution {
 	role := func(i int) string {
 		if i == 0 {
-			return p.primaryRole()
+			return primary
 		}
 		return "ads"
 	}

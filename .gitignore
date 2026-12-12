@@ -36,6 +36,7 @@ __pycache__/
 # Local container builds and deployment targets
 /build/
 /deploy.yaml
+/config.local.yml
 
 # Local SQLite state and offline snapshots
 *.db

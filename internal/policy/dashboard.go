@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"time"
 )
 
 // ErrConflict means another writer published since the form was rendered.
@@ -32,14 +33,8 @@ func (m *Manager) Edit(ctx context.Context, expected int64, args []string) error
 		return errors.New("missing parameters")
 	}
 	switch args[0] {
-	case "enable", "disable", "rollback":
+	case "enable", "enable-profiles", "disable", "rollback":
 		return m.change(ctx, args[0], args[1], expected)
-	case "allow", "deny", "revoke":
-		limits := arity[args[0]]
-		if len(args) >= limits[0] && len(args) <= limits[1] {
-			_, err := m.ruleCommand(ctx, args, expected)
-			return err
-		}
 	case "history":
 		rows, err := strconv.Atoi(args[1])
 		if err == nil && (rows == 10 || rows == 25 || rows == 50) {
@@ -50,6 +45,26 @@ func (m *Manager) Edit(ctx context.Context, expected int64, args []string) error
 		}
 	}
 	return errors.New("invalid edit")
+}
+
+// ChangeRule returns the inverse of a successful edit for this session.
+// The revision check inside editRule also covers the snapshot read here.
+func (m *Manager) ChangeRule(ctx context.Context, expected int64, change Rule) (Rule, error) {
+	if expected <= 0 || expected != m.Settings().Revision {
+		return Rule{}, ErrConflict
+	}
+	if change.Action != "allow" && change.Action != "deny" && change.Action != "revoke" {
+		return Rule{}, errors.New("invalid rule action")
+	}
+	name, err := Canonical(change.Domain)
+	if err != nil {
+		return Rule{}, err
+	}
+	prior := activeRule(m.Snapshot().rules, key{name, change.Scope == "suffix"}, time.Now().Unix())
+	if prior.Action == "" {
+		prior = Rule{Domain: name, Scope: change.Scope, Action: "revoke"}
+	}
+	return prior, m.editRule(ctx, change, expected)
 }
 
 // Preview describes the exact candidate that can be approved for publication.

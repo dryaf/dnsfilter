@@ -21,6 +21,7 @@ type Source struct {
 	Name                     string `json:"name"`
 	Format                   string `json:"format"`
 	Enabled                  bool   `json:"enabled"`
+	ProfilesOnly             bool   `json:"profiles_only"`
 	Active                   int64  `json:"revision"`
 	Previous                 int64  `json:"previous"`
 	Entries                  int    `json:"entries"`
@@ -46,6 +47,7 @@ type Manager struct {
 	settings     Settings
 	jobs         singleflight.Group
 	requireLists bool
+	options      ProfileOptions
 }
 
 var generation atomic.Uint64
@@ -53,7 +55,12 @@ var generation atomic.Uint64
 // New loads committed state without waiting for any network call. Presets
 // remain seeded even when an operator subsequently removes the source.
 func New(ctx context.Context, store *storage.Store, c Config, requireLists bool) (*Manager, error) {
-	m := &Manager{store: store, config: c, client: newClient(c.Bootstrap), requireLists: requireLists}
+	return NewWithProfiles(ctx, store, c, requireLists, ProfileOptions{})
+}
+
+// NewWithProfiles validates stored profiles against the gateway configuration.
+func NewWithProfiles(ctx context.Context, store *storage.Store, c Config, requireLists bool, opts ProfileOptions) (*Manager, error) {
+	m := &Manager{options: opts, store: store, config: c, client: newClient(c.Bootstrap), requireLists: requireLists}
 	err := m.commit(ctx, 0, all, func(tx *sql.Tx) error {
 		for _, preset := range c.SeedPresets {
 			res, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO seeded_presets VALUES (?)", preset)
@@ -86,7 +93,9 @@ type rebuild int
 
 const (
 	metadata rebuild = iota
+	refreshStatus
 	rulesOnly
+	profilesOnly
 	all
 )
 
@@ -104,10 +113,9 @@ func (m *Manager) commit(ctx context.Context, expected int64, kind rebuild, appl
 			return err
 		}
 		var err error
-		// Initialize from the durable counter on startup. Every subsequent
-		// publication, including CLI and scheduled updates, invalidates old forms.
+		// A check that only changes scheduling or health leaves edits valid.
 		query := "SELECT revision,history_rows FROM settings WHERE id=1"
-		if m.current.Load() != nil {
+		if m.current.Load() != nil && kind != refreshStatus {
 			query = "UPDATE settings SET revision=revision+1 WHERE id=1 RETURNING revision,history_rows"
 		}
 		if err = tx.QueryRowContext(ctx, query).Scan(&settings.Revision, &settings.HistoryRows); err != nil {
@@ -122,18 +130,11 @@ func (m *Manager) commit(ctx context.Context, expected int64, kind rebuild, appl
 				return err
 			}
 		}
-		if kind == metadata {
+		if kind == metadata || kind == refreshStatus {
 			return nil
 		}
-		next = &Snapshot{Generation: generation.Add(1)}
-		if err = next.loadRules(ctx, tx); err != nil {
-			return err
-		}
-		if kind == rulesOnly {
-			next.lists = m.Snapshot().lists
-			return nil
-		}
-		return next.loadLists(ctx, tx, sources)
+		next, err = m.buildSnapshot(ctx, tx, kind, sources)
+		return err
 	})
 	if err != nil {
 		return err
@@ -148,7 +149,7 @@ func (m *Manager) commit(ctx context.Context, expected int64, kind rebuild, appl
 }
 
 func loadSources(ctx context.Context, tx *sql.Tx) ([]Source, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.name,b.location,b.format,b.enabled,b.generation,
+	rows, err := tx.QueryContext(ctx, `SELECT b.id,b.name,b.location,b.format,b.enabled,b.profiles_only,b.generation,
  coalesce(b.active,0),coalesce(b.previous,0),b.last_success,b.next_check,b.failures,b.last_error,
  coalesce(r.entries,0),coalesce(r.checksum,''),coalesce(r.etag,''),coalesce(r.modified,'')
  FROM blocklists b LEFT JOIN revisions r ON r.id=b.active AND r.list_id=b.id ORDER BY b.name`)
@@ -159,7 +160,7 @@ func loadSources(ctx context.Context, tx *sql.Tx) ([]Source, error) {
 	sources := []Source{}
 	for rows.Next() {
 		var s Source
-		if err = rows.Scan(&s.id, &s.Name, &s.location, &s.Format, &s.Enabled, &s.generation, &s.Active, &s.Previous, &s.Success, &s.Next, &s.Failures, &s.LastError, &s.Entries, &s.Checksum, &s.etag, &s.modified); err != nil {
+		if err = rows.Scan(&s.id, &s.Name, &s.location, &s.Format, &s.Enabled, &s.ProfilesOnly, &s.generation, &s.Active, &s.Previous, &s.Success, &s.Next, &s.Failures, &s.LastError, &s.Entries, &s.Checksum, &s.etag, &s.modified); err != nil {
 			return nil, err
 		}
 		sources = append(sources, s)
@@ -168,10 +169,13 @@ func loadSources(ctx context.Context, tx *sql.Tx) ([]Source, error) {
 }
 
 func (s *Snapshot) loadLists(ctx context.Context, tx *sql.Tx, sources []Source) error {
-	s.lists = map[key][]string{}
+	s.lists = listIndex{members: map[key][]string{}, defaults: map[string]bool{}}
 	for _, src := range sources {
 		if !src.Enabled || src.Active == 0 {
 			continue
+		}
+		if !src.ProfilesOnly {
+			s.lists.defaults[src.Name] = true
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT d.name FROM domain_sources ds JOIN domains d ON d.id=ds.domain WHERE ds.revision=?`, src.Active)
 		if err != nil {
@@ -185,7 +189,7 @@ func (s *Snapshot) loadLists(ctx context.Context, tx *sql.Tx, sources []Source) 
 				return err
 			}
 			k := key{name, src.Format == "wildcard"}
-			s.lists[k] = append(s.lists[k], src.Name)
+			s.lists.members[k] = append(s.lists.members[k], src.Name)
 			n++
 		}
 		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
@@ -290,21 +294,20 @@ func (m *Manager) add(ctx context.Context, name, format, location string) error 
 func (m *Manager) change(ctx context.Context, action, name string, expected int64) error {
 	return m.commit(ctx, expected, all, func(tx *sql.Tx) error {
 		var query string
+		args := []any{name}
 		switch action {
 		case "remove":
 			query = "DELETE FROM blocklists WHERE name=?"
-		case "enable":
-			query = "UPDATE blocklists SET enabled=1,generation=generation+1 WHERE name=? AND active IS NOT NULL"
+		case "enable", "enable-profiles":
+			query = "UPDATE blocklists SET enabled=1,profiles_only=?,generation=generation+1 WHERE name=? AND active IS NOT NULL"
+			args = []any{action == "enable-profiles", name}
 		case "disable":
 			query = "UPDATE blocklists SET enabled=0,generation=generation+1 WHERE name=?"
 		case "rollback":
 			query = "UPDATE blocklists SET active=previous,previous=active,generation=generation+1,next_check=? WHERE name=? AND previous IS NOT NULL"
+			args = []any{time.Now().Add(m.config.UpdateInterval).Unix(), name}
 		default:
 			return errors.New("unknown source action")
-		}
-		args := []any{name}
-		if action == "rollback" {
-			args = []any{time.Now().Add(m.config.UpdateInterval).Unix(), name}
 		}
 		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
@@ -324,7 +327,8 @@ func (m *Manager) cleanup(ctx context.Context) error {
 	return m.store.Write(ctx, func(tx *sql.Tx) error {
 		for _, q := range []string{
 			"DELETE FROM custom_rules WHERE (domain,scope) IN (SELECT domain,scope FROM custom_rules WHERE expires>0 AND expires<=unixepoch() LIMIT 2000)",
-			"DELETE FROM domains WHERE id IN (SELECT id FROM domains WHERE NOT EXISTS (SELECT 1 FROM domain_sources WHERE domain=domains.id) AND NOT EXISTS (SELECT 1 FROM custom_rules WHERE domain=domains.id) LIMIT 10000)",
+			"DELETE FROM profile_rules WHERE (profile,domain,scope) IN (SELECT profile,domain,scope FROM profile_rules WHERE expires>0 AND expires<=unixepoch() LIMIT 2000)",
+			"DELETE FROM domains WHERE id IN (SELECT id FROM domains WHERE NOT EXISTS (SELECT 1 FROM profile_rules WHERE domain=domains.id) AND NOT EXISTS (SELECT 1 FROM domain_sources WHERE domain=domains.id) AND NOT EXISTS (SELECT 1 FROM custom_rules WHERE domain=domains.id) LIMIT 10000)",
 		} {
 			if _, err := tx.ExecContext(ctx, q); err != nil {
 				return err
@@ -408,19 +412,22 @@ func (m *Manager) Metrics() ListMetrics {
 	return stats
 }
 
+// ErrDefaultLists identifies a missing prerequisite that offline list repair can fix.
+var ErrDefaultLists = errors.New("local and hybrid ad filtering require an active default list")
+
 func requireActive(sources []Source) error {
 	ready := false
 	for _, s := range sources {
-		if !s.Enabled {
+		if !s.Enabled || s.ProfilesOnly {
 			continue
 		}
 		if s.Active == 0 || s.Entries == 0 {
-			return fmt.Errorf("source %s requires a validated revision", s.Name)
+			return fmt.Errorf("%w: refresh %s before enabling it", ErrDefaultLists, s.Name)
 		}
 		ready = true
 	}
 	if !ready {
-		return errors.New("no active blocklists: preload and enable a source in upstream mode first")
+		return fmt.Errorf("%w: enable a default list first or use upstream mode", ErrDefaultLists)
 	}
 	return nil
 }

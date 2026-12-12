@@ -19,6 +19,7 @@ It runs as a system service or a rootless Podman container on Linux servers, pro
     *   DNS TTLs account for both local cache time and HTTP `Age` on DoH responses.
     *   Combined filter decisions expire with the shortest resolver lifetime, including time spent waiting for another resolver. The same limit is sent to clients.
     *   NXDOMAIN and NODATA responses with a SOA use the smaller of its TTL and MINIMUM for negative caching; responses without a usable lifetime are not cached.
+*   **[Network profiles](docs/profiles.md)** with longest-prefix IPv4 and IPv6 matching, resolver and ad settings, list selections and custom rules.
 *   **[Private WireGuard dashboard](docs/dashboard.md)** with per-address activity and optional authenticated HTTPS administration. Both web listeners default to off.
 *   **Observability:** Built-in HTTP server for **JSON metrics** (`/metrics`) and Health Checks (`/health`).
 *   **Resilience:**
@@ -55,7 +56,18 @@ SSH_PORT=22
 ```
 
 ### 2. Service Configuration (`config.yml`)
-The behavior is controlled by `config.yml`.
+The shipped `config.yml` accepts DNS from loopback only and has no whitelist exceptions. **Before deploying to WireGuard**, set `allowed_clients` to your actual tunnel network. For example, use `allowed_clients: [10.99.0.0/24]` if that is the network assigned to your peers. The `WG=yes` flag configures the firewall and service dependencies. It does not grant DNS access.
+
+For Ansible, keep your settings in a private, Git-ignored file. If you already have a production configuration, start from that file to preserve your settings. For a new installation, run the following from the repository root.
+
+```bash
+cp -n config.yml config.local.yml
+export DNSFILTER_CONFIG="$PWD/config.local.yml"
+```
+
+Edit `config.local.yml` before deploying. To keep this selection across shells, set `DNSFILTER_CONFIG=/absolute/path/to/config.local.yml` in `.env`. Both `make deploy` and `make deploy-config` fall back to `config.yml` when the variable is unset or empty.
+
+The shipped defaults include the following settings.
 
 ```yaml
 listen_addr: 0.0.0.0:53
@@ -63,19 +75,13 @@ metrics_addr: 127.0.0.1:8080 # JSON metrics and health check
 request_timeout: 4s
 cache_size: 10000           # In-memory cache capacity
 
-# Restrict these examples to the actual VPN/LAN networks you serve.
-allowed_clients:
-  - 10.0.0.0/8
-  - 172.16.0.0/12
-  - 192.168.0.0/16
-  - fc00::/7
+allowed_clients: []
 
 filter_malware: true
 filter_porn: true
 filter_ads: true
 
-whitelist:
-  - trusted-site.com
+whitelist: []
 
 # Upstream Resolvers
 resolver_unfiltered:
@@ -99,7 +105,7 @@ resolver_anti_ads:
   url: https://dns.adguard-dns.com/dns-query
 ```
 
-DNS always permits loopback clients. Omitting `allowed_clients`, or setting it to an empty list, permits only loopback. This restriction applies to UDP and TCP independently of the host firewall. The supplied configuration allows private IPv4 and IPv6 ULA networks; use narrower CIDRs for your deployment. Metrics bind to loopback by default.
+DNS always permits loopback clients. Omitting `allowed_clients`, or setting it to an empty list, permits only loopback. This restriction applies to UDP and TCP independently of the host firewall. Use one YAML document and explicit lists. A blank or null access list is invalid. Use a network address such as `10.99.0.0/24` or a single address with `/32` or `/128`. The service rejects host bits in access networks such as `10.99.0.2/24`. Metrics bind to loopback by default.
 
 Startup rejects missing required resolvers, null resolver entries, invalid addresses or client networks, negative timeouts/cache sizes, and non-HTTPS DoH URLs. The selected primary resolver is `resolver_anti_porn` when `filter_porn` is enabled, otherwise `resolver_anti_malware` when `filter_malware` is enabled, otherwise `resolver_unfiltered`. With ads filtering enabled, upstream and hybrid modes require `resolver_anti_ads`. Local mode can omit it. Any whitelist requires `resolver_unfiltered`.
 
@@ -145,11 +151,15 @@ database:
   cleanup_interval: 1h
 ```
 
-Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 4** adds a display preference and a shared revision for admin edits. It retains optional anonymous hourly statistics and upstream observations alongside list revisions, memberships, rules and update history. Both collection options default to off. DNS answers stay in memory and requests never wait for SQLite. See [statistics and privacy](docs/statistics.md) before enabling storage of blocked hostnames.
+Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 6** includes profiles, network assignments, independent default and profile list selections and scoped rules alongside the shared admin revision and display preference. It retains optional anonymous hourly statistics and upstream observations alongside list revisions, memberships, rules and update history. Both collection options default to off. DNS answers stay in memory and requests never wait for SQLite. See [statistics and privacy](docs/statistics.md) before enabling storage of blocked hostnames.
 
 Use a dedicated local directory owned by the service account (mode `0700`) with private files (`0600`). Keep the configuration and executable outside this directory. Each gateway needs its own database. The service holds an exclusive lock on `<path>.lock` while running. Leave the lock file in place after shutdown.
 
 Startup checks integrity, schema history and available space before serving. It applies embedded migrations in a transaction and saves a verified `.before-v<version>-<timestamp>` snapshot before upgrading an existing schema. Incompatible, corrupt, busy or unwritable required state can prevent startup. Each connection enables foreign keys and waits up to one second for a SQLite lock. The service serializes writes and periodically checkpoints the write-ahead log (WAL). A maintenance failure is logged and retried on the next interval. Cache cleanup and database maintenance stop with the service.
+
+### Filtering profiles by network
+
+Use [network profiles](docs/profiles.md) to apply policies to WireGuard ranges or individual devices. Enable SQLite and `profiles.enabled`, then preview and apply assignments in the HTTPS admin area or through the CLI. The gateway policy remains the default. Profile selection never grants access.
 
 ### Local filtering and public lists
 
@@ -166,6 +176,8 @@ Check the first import with `sudo -u dnsfilter /usr/local/bin/dns_filter -config
 ### Database checks and recovery
 
 `-checkConfig` validates YAML without accessing the database. Its JSON includes `database_path` when enabled. `-checkDatabase` checks compatibility and space without migrating. A missing database is valid on a first install. Allow at least 1 MiB free plus space for snapshots, migration work and WAL growth.
+
+Before restarting with a changed configuration, run `sudo -u dnsfilter /usr/local/bin/dns_filter -configFile /etc/dnsfilter.yml -checkPolicy` on the gateway with the candidate binary and YAML. With storage enabled, this checks migrations, presets, lists and profiles on a private temporary copy of SQLite, including committed changes in the WAL. It uses an empty database for a first install. Provide enough space in the service user's temporary directory (`TMPDIR`) for the copy and migration work. It leaves the original policy intact and opens no listeners. Live startup still checks TLS files and port availability. See [offline list recovery](docs/local-filtering.md#recover-a-missing-default-list) if local or hybrid filtering has no active default list.
 
 For a manual snapshot on an Ansible host, keep the matching executable and YAML and use a new backup filename each time. Run database commands as the service account. Substitute the configured DNS address for the final probe.
 
@@ -226,7 +238,7 @@ On a failed first install, rollback verifies that the service is stopped and dis
 The checks are also available directly:
 
 ```bash
-./service/dns_filter_linux -checkConfig -configFile config.yml
+./service/dns_filter_linux -checkConfig -configFile "${DNSFILTER_CONFIG:-config.yml}"
 ./service/dns_filter_linux -checkDNS 127.0.0.1:53
 ```
 
@@ -251,7 +263,7 @@ make deploy WG=yes
 Full deployments update existing systemd units from `templates/dns-filter.service.j2`. `WG=yes` adds a dependency on `wg-quick@wg0.service`; a subsequent full deployment with `WG=no` removes it. The [private dashboard](docs/dashboard.md) requires `WG=yes` and active UFW for Ansible deployments. Use `make deploy-config WG=yes` for its config-only updates.
 
 ### Fast Config Update
-If you only changed `config.yml` (e.g., added a whitelist domain), use this to upload the config and reload the service without rebuilding the binary.
+If you only changed your configuration (e.g., added a whitelist domain), use this to upload the config and reload the service without rebuilding the binary.
 
 ```bash
 make deploy-config
@@ -271,7 +283,7 @@ Copy and configure the deployment template:
 cp deploy.yaml.example deploy.yaml
 ```
 
-Set the SSH host/user, `target_dir`, and `build.arch` (`amd64` or `arm64`) in `deploy.yaml`. Configure the actual client networks and resolvers in `config.yml`. The local `deploy.yaml` is ignored by Git. `deploy` transfers `config.yml` as a separate artifact and mounts it read-only at `/etc/dnsfilter.yml`; `.dockerignore` excludes configuration from the image build context. The user namespace mapping lets the container read a configuration owned by the deployment user even with mode `0600`.
+Set the SSH host/user, `target_dir`, and `build.arch` (`amd64` or `arm64`) in `deploy.yaml`. Configure the actual client networks and resolvers in the YAML artifact. To use `config.local.yml`, update both the artifact name and the mount source in `deploy.yaml`. Podman does not use `DNSFILTER_CONFIG`. The local `deploy.yaml` is ignored by Git. `deploy` transfers `config.yml` as a separate artifact and mounts it read-only at `/etc/dnsfilter.yml`; `.dockerignore` excludes configuration from the image build context. The user namespace mapping lets the container read a configuration owned by the deployment user even with mode `0600`.
 
 ### Host Setup
 

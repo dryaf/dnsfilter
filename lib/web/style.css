@@ -93,3 +93,25 @@ td:last-child { white-space: nowrap; color: var(--muted) }
   .tag { padding: 2px 5px; font-size: 11px }
   .row label { width: 100% }
 }
+textarea, pre {
+  font: 14px/1.6 ui-monospace, monospace; color: inherit;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+textarea {
+  display: block; width: 100%; margin-top: 16px; padding: 14px;
+  resize: vertical; border: 1px solid #b6c6d1; border-radius: 8px; background: #f9fbfd;
+}
+.stats.impact { grid-template-columns: repeat(3, 1fr) }
+@media (max-width: 560px) {
+  .stats.impact { grid-template-columns: 1fr }
+  nav { gap: 8px; justify-content: space-between }
+}
+.problem {
+  padding: 12px; margin-top: 16px; border-radius: 8px; color: #8d291b;
+  background: #fff0eb; white-space: pre-wrap;
+}
+.check { display: flex; align-items: center; gap: 8px; min-height: 44px }
+.check input { width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--accent) }
+details { margin: 16px 0 }
+summary { color: var(--accent); cursor: pointer; font-weight: 600 }
+details pre { max-height: 22rem; overflow: auto; padding: 12px; background: #f3f6f9 }

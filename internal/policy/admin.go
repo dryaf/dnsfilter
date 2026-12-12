@@ -15,9 +15,10 @@ import (
 
 // Command arities include the verb.
 var arity = map[string][2]int{
+	"profiles": {1, 1}, "profile-preview": {2, 2}, "profile-apply": {4, 4},
 	"statistics": {1, 1}, "observations": {1, 1}, "purge-observations": {1, 1},
 	"list": {1, 1}, "rules": {1, 1}, "check": {2, 2}, "export": {2, 2}, "add": {4, 4}, "refresh": {2, 3},
-	"enable": {2, 2}, "disable": {2, 2}, "rollback": {2, 2}, "remove": {2, 2},
+	"enable": {2, 2}, "enable-profiles": {2, 2}, "disable": {2, 2}, "rollback": {2, 2}, "remove": {2, 2},
 	"allow": {3, 4}, "deny": {3, 4}, "revoke": {3, 3},
 }
 
@@ -29,9 +30,16 @@ func (m *Manager) Execute(ctx context.Context, args []string) (any, error) {
 	cmd := args[0]
 	limits := arity[cmd]
 	if len(args) < limits[0] || len(args) > limits[1] {
-		return nil, errors.New("expected statistics, observations, purge-observations, list, rules, check DOMAIN, add ID FORMAT LOCATION, refresh ID [SHA256], export|enable|disable|remove|rollback ID, allow|deny DOMAIN exact|suffix [DURATION] or revoke DOMAIN exact|suffix")
+		return nil, errors.New("expected profiles, profile-preview FILE, profile-apply FILE REVISION SHA256, statistics, observations, purge-observations, list, rules, check DOMAIN, add ID FORMAT LOCATION, refresh ID [SHA256], export|enable|enable-profiles|disable|remove|rollback ID, allow|deny DOMAIN exact|suffix [DURATION] or revoke DOMAIN exact|suffix")
 	}
+	return m.executeValidated(ctx, args)
+}
+
+func (m *Manager) executeValidated(ctx context.Context, args []string) (any, error) {
+	cmd := args[0]
 	switch cmd {
+	case "profiles", "profile-preview", "profile-apply":
+		return m.profileCommand(ctx, args)
 	case "statistics":
 		return m.store.Hours(ctx, time.Now())
 	case "observations":
@@ -155,7 +163,7 @@ func (m *Manager) Serve(ctx context.Context, l *net.UnixListener) error {
 				defer closeOnStop()
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 				var args []string
-				if err := json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&args); err != nil {
+				if err := json.NewDecoder(io.LimitReader(conn, 6*MaxProfileBytes+8192)).Decode(&args); err != nil {
 					return
 				}
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))

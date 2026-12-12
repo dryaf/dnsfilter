@@ -1,0 +1,98 @@
+{{define "profiles"}}
+<div class="heading">
+  <div>
+    <h1>{{if .Review}}Review profile changes{{else}}Network profiles{{end}}</h1>
+    <p>Policy revision {{.Revision}} · {{if .ProfilesEnabled}}Routing enabled{{else}}Routing disabled in YAML. Saved profiles are inactive.{{end}}</p>
+  </div>
+  <a class="button" href="/admin/diagnostics">Check a policy</a>
+</div>
+{{with .Review}}
+<div class="stats impact">
+  <div>New assignments<strong class="teal">{{.Added}}</strong></div>
+  <div>Changed assignments<strong>{{.Changed}}</strong></div>
+  <div>Removed assignments<strong>{{.Removed}}</strong></div>
+</div>
+{{end}}
+<div class="columns">
+  <section>
+    <h2>{{if .Review}}Proposed configuration{{else}}Edit configuration{{end}}</h2>
+    <p>This replaces all stored profiles and CIDR assignments together.</p>
+    {{if .Problem}}<p class="problem" role="alert">{{.Problem}}</p>{{end}}
+    {{if .PreviousRevision}}<p>Your draft started at revision {{.PreviousRevision}}. Current revision {{.Revision}}.</p>
+    {{if .CurrentDocument}}<details><summary>Compare with saved configuration</summary><pre>{{.CurrentDocument}}</pre></details>{{end}}
+    <h2>Your draft</h2>{{end}}
+    <form method="post" action="/admin/profiles">
+      {{template "fields" .}}
+      <textarea name="document" aria-label="Profile YAML" rows="17" spellcheck="false" required {{if .Review}}readonly{{end}}>{{.Document}}</textarea>
+      <div class="row">
+        {{if .Review}}
+        <input type="hidden" name="checksum" value="{{.Review.Checksum}}">
+        <button name="action" value="apply">Apply changes</button>
+        <button name="action" value="revise" class="secondary">Keep editing</button>
+        <a href="/admin/profiles">Cancel</a>
+        {{else}}
+        <button name="action" value="preview">{{if .PreviousRevision}}Review again{{else}}Preview changes{{end}}</button>
+        {{if .PreviousRevision}}<a href="/admin/profiles">Discard draft</a>{{end}}
+        {{end}}
+      </div>
+    </form>
+  </section>
+  <aside>
+    {{if .Review}}
+    <section class="note">
+      <h2>Before applying</h2>
+      <p>Counts refer to network assignments, including edits to their selected policies. They do not count individual devices.</p>
+      <p>The most specific prefix wins. The default policy applies when no prefix matches or the selected profile is disabled.</p>
+    </section>
+    {{else}}
+    <section class="note">
+      <h2>Example assignment</h2>
+      <pre>profiles:
+  - id: family
+    primary: family
+    ads: inherit
+assignments:
+  - cidr: 192.0.2.10/32
+    profile: family</pre>
+      <p>Use a more specific prefix with <b>profile: default</b> for an exception. Only existing DNS clients can use a profile.</p>
+    </section>
+    <section>
+      <h2>Profile options</h2>
+      <p><b>primary</b> accepts inherit, family, malware or unfiltered.</p>
+      <p><b>ads</b> accepts inherit, off, upstream, local or hybrid. Local and hybrid require a <b>lists</b> array of active IDs.</p>
+      <p>{{if .ActiveLists}}Available lists · {{join .ActiveLists ", "}}{{else}}No active lists. Enable a source under <a href="/admin/lists">Lists</a> before selecting local or hybrid.{{end}}</p>
+      <p>To keep a feed out of the default policy, choose <b>Enable for profiles only</b> under <a href="/admin/lists">Lists</a>.</p>
+      <p>Optional <b>rules</b> take a domain, scope (exact or suffix), action (allow or deny) and optional expires_unix. Global rules win.</p>
+    </section>
+    {{end}}
+  </aside>
+</div>
+{{end}}
+
+{{define "diagnose"}}
+<section>
+  <h2>Effective DNS policy</h2>
+  <p>Simulate a lookup using a source address. This reads no peer history and sends no DNS traffic.</p>
+  <form class="row" method="post" action="/admin/diagnose">
+    {{template "fields" .}}
+    <label>Source IP<input name="address" autocomplete="off" value="{{.ExampleIP}}" placeholder="192.0.2.10" required></label>
+    <label>Domain<input name="domain" autocomplete="off" spellcheck="false" value="{{.Domain}}" placeholder="example.org" required></label>
+    <button>Check policy</button>
+  </form>
+  {{if .ExampleIP}}
+    {{if .Refused}}<p>DNS access refused by the global client policy.</p>
+    {{else}}
+    <p>Profile <b>{{.EffectiveID}}</b> · {{if .Network}}Winning prefix {{.Network}}{{else}}No matching assignment{{end}}</p>
+    <p>Primary {{.Primary}} · Ads {{.AdMode}}{{if .ListIDs}} · Lists {{join .ListIDs ", "}}{{end}}</p>
+    <p>
+      {{if .Whitelisted}}YAML whitelist · Bypass all filters.
+      {{else if .Match.Custom}}<b>{{.Match.Action}}</b> · {{if .Match.ProfileRule}}Profile{{else}}Global{{end}} {{.Match.Winner.Scope}} rule for {{.Match.Winner.Domain}}{{if .Match.Expires}} · Expires {{stamp .Match.Expires}}{{end}}
+      {{else if .Match.Sources}}<b>deny</b> · Primary list {{index .Match.Sources 0}}
+      {{else}}No local match. Upstream policy determines the reply.{{end}}
+      {{if eq .Match.Action "allow"}} · Ad filtering skipped{{end}}
+      {{if .Match.Sources}} · Matching lists {{join .Match.Sources ", "}}{{end}}
+    </p>
+    {{end}}
+  {{end}}
+</section>
+{{end}}
