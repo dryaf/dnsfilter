@@ -144,11 +144,8 @@ resolver_anti_ads:
 			})
 
 			msg, err := filter.ResolveDomain(context.Background(), tc.domain, 1, logger)
-			if err != nil && msg == nil {
-				t.Fatalf("ResolveDomain returned a nil message with error: %v", err)
-			}
 			if msg == nil {
-				t.Fatal("ResolveDomain returned a nil message")
+				t.Fatalf("ResolveDomain returned a nil message (error %v)", err)
 			}
 
 			// Assertions
@@ -602,7 +599,7 @@ func newTestFilterWithMocks(t *testing.T, configYAML string, mocks map[string]dn
 	t.Helper()
 	tmpDir := t.TempDir()
 	configFile := filepath.Join(tmpDir, "config.yml")
-	err := os.WriteFile(configFile, []byte(configYAML), 0644)
+	err := os.WriteFile(configFile, []byte(configYAML), 0600)
 	if err != nil {
 		t.Fatalf("Failed to write temp config file: %v", err)
 	}

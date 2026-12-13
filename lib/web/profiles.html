@@ -1,27 +1,30 @@
 {{define "diagnose"}}
-<section>
+<section id="simulate">
   <h2>Effective DNS policy</h2>
   <p>Simulate a lookup using a source address. This reads no peer history and sends no DNS traffic.</p>
-  <form class="row" method="post" action="/admin/diagnose">
+  <form class="row" method="post" action="/admin/diagnose#simulate">
     {{template "fields" .}}
     <label>Source IP<input name="address" autocomplete="off" value="{{.ExampleIP}}" placeholder="192.0.2.10" required></label>
     <label>Domain<input name="domain" autocomplete="off" spellcheck="false" value="{{.Domain}}" placeholder="example.org" required></label>
+    {{template "test-at" .}}
     <button>Check policy</button>
   </form>
   {{if .ExampleIP}}
-    {{if .Refused}}<p>DNS access refused by the global client policy.</p>
+    <ol class="trace">
+    {{if .Refused}}<li class="stop"><b>Access denied</b><p>DNS access refused by the global client policy.</p></li>
     {{else}}
-    <p>Profile <b>{{.EffectiveID}}</b> · {{if .Network}}Winning prefix {{.Network}}{{else}}No matching assignment{{end}}</p>
-    <p>Primary {{.Primary}} · Ads {{.AdMode}}{{if .ListIDs}} · Lists {{join .ListIDs ", "}}{{end}}</p>
-    <p>
+    <li><b>Client admitted</b><p>{{.ExampleIP}} passes the gateway access list.</p></li>
+    <li><b>Network policy</b><p>Profile <b>{{.EffectiveID}}</b> · {{if .Network}}Winning prefix {{.Network}}{{else}}No matching assignment{{end}}</p></li>
+    <li><b>Configured filters</b><p>Primary {{.Primary}} · Ads {{.AdMode}}{{if .ListIDs}} · Lists {{join .ListIDs ", "}}{{end}}</p></li>
+    <li class="{{if eq .Match.Action "deny"}}stop{{end}}"><b>{{if .Whitelisted}}Unfiltered lookup{{else if eq .Match.Action "deny"}}Blocked locally{{else}}Forward to resolver{{end}}</b><p>
       {{if .Whitelisted}}YAML whitelist · Bypass all filters.
-      {{else if .Match.Custom}}<b>{{.Match.Action}}</b> · {{if .Match.ProfileRule}}Profile{{else}}Global{{end}} {{.Match.Winner.Scope}} rule for {{.Match.Winner.Domain}}{{if .Match.Expires}} · Expires {{stamp .Match.Expires}}{{end}}
+      {{else if .Match.Custom}}<b>{{.Match.Action}}</b> · {{if .Match.ProfileRule}}Profile{{else}}Global{{end}} {{.Match.Winner.Scope}} rule for {{.Match.Winner.Domain}}
       {{else if .Match.Sources}}<b>deny</b> · Primary list {{index .Match.Sources 0}}
       {{else}}No local match. Upstream policy determines the reply.{{end}}
       {{if eq .Match.Action "allow"}} · Ad filtering skipped{{end}}
       {{if .Match.Sources}} · Matching lists {{join .Match.Sources ", "}}{{end}}
-    </p>
-    {{end}}
+    </p>{{template "timing" .Match}}</li>
+    {{end}}</ol>
   {{end}}
 </section>
 {{end}}

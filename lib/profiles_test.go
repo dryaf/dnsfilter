@@ -162,6 +162,11 @@ func TestProfileCacheAndResolverAttribution(t *testing.T) {
 	h := routedPolicy(t)
 	h.filter.Config.Resolvers["resolver_anti_malware"].dnsClient = &mockDNSClient{Handler: func(q *dns.Msg) (*dns.Msg, error) {
 		h.primary.Add(1)
+		// A confirmed primary block may cancel ads before it runs. Use an
+		// ordinary NXDOMAIN for the lookup that checks ads participation.
+		if q.Question[0].Name == "ad.test." {
+			return negative(q, 0), nil
+		}
 		return negative(q, 17), nil
 	}}
 	for range 3 {

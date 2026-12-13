@@ -4,6 +4,10 @@ A high-performance, production-ready DNS proxy written in Go. This service acts 
 
 It runs as a system service or a rootless Podman container on Linux servers, protecting VPN gateways (WireGuard) or local networks.
 
+## v1.0 Linux packages
+
+Run `make dist` and `make verify-dist` to build and check static Linux amd64 and arm64 archives under `build/dist/v1.0.0/`. Each includes a loopback-only example for port 5300. Run `./dns-filter -version -json` inside the unpacked directory to identify the build and supported database schema. See [packages, compatibility and upgrades](docs/releases.md) and the [WireGuard rollback rehearsal](docs/releases.md#rehearse-a-wireguard-upgrade-and-rollback).
+
 ## WireGuard quickstart
 
 On a Debian or Ubuntu controller with Go 1.27.5 or later and verified SSH access to your existing wg0 gateway, run
@@ -14,26 +18,27 @@ sudo apt install python3 python3-yaml ansible openssh-client
 make setup SSH_HOST=operator@gateway
 ```
 
-Replace the example target with your SSH account and gateway. Review the proposed changes before confirming. See [installation and operational reliability](docs/operations.md) for upgrades, `make doctor`, `make recover` and rootless Podman instructions. v0.9.0 keeps SQLite schema 6.
+Replace the example target with your SSH account and gateway. Review the proposed changes before confirming. See [installation and operational reliability](docs/operations.md) for upgrades, `make doctor`, `make recover` and rootless Podman instructions. **v1.0.0 keeps schema 7 from v0.13.0 and upgrades older databases on startup.** [Back up the current database](#database-checks-and-recovery) with the matching binary before upgrading. Existing service YAML still works.
 
 ## Features
 
 *   **Category Blocking:** Toggleable filters for Malware, Adult Content, and Advertisements.
-*   **[Local filtering](docs/local-filtering.md)** with opt-in HaGeZi, file and HTTPS lists, automatic refresh and custom rules.
+*   **[Local filtering](docs/local-filtering.md)** with opt-in HaGeZi, hosts and domain-only Adblock feeds, automatic refresh and [scheduled allow and block rules](docs/local-filtering.md#schedule-a-rule).
 *   **Split-Horizon Resolution:** Routes traffic to different upstream resolvers based on the type of content being filtered.
 *   **Protocol Support:**
     *   **Downstream:** Listens on both **UDP** and **TCP** (RFC compliant).
     *   **Upstream:** Supports UDP DNS with TCP fallback, TCP DNS, **DNS-over-TLS (DoT)** and **DNS-over-HTTPS (DoH)**.
 *   **Client Access:** Loopback plus explicitly allowed client networks; unauthorized requests receive REFUSED before any cache or upstream access.
 *   **Performance:**
-    *   In-memory **TTL Cache** to reduce latency and upstream load.
-    *   Concurrent resolution strategies.
+    *   The in-memory TTL cache evicts the least recently used entry at capacity.
+    *   Concurrent requests for the same cache key share one upstream lookup. Profiles, rule changes and DNSSEC flags stay isolated.
+    *   A confirmed primary block can return while the ad resolver is still pending. Positive answers require all configured checks to succeed.
     *   DNS TTLs account for both local cache time and HTTP `Age` on DoH responses.
     *   Combined filter decisions expire with the shortest resolver lifetime, including time spent waiting for another resolver. The same limit is sent to clients.
     *   NXDOMAIN and NODATA responses with a SOA use the smaller of its TTL and MINIMUM for negative caching; responses without a usable lifetime are not cached.
 *   **[WireGuard setup and upgrades](docs/wireguard-setup.md)** with a private configuration generator, per-peer access checks and a gateway preflight before activation.
 *   **[Network profiles](docs/profiles.md)** with guided editing, single-device exceptions, IPv4 and IPv6 assignments, and side-by-side testing before you apply changes.
-*   **[Private WireGuard dashboard](docs/dashboard.md)** with per-address activity and optional authenticated HTTPS administration. Both web listeners default to off.
+*   **[Private WireGuard dashboard](docs/dashboard.md)** with per-address activity charts, searchable blocks and optional authenticated HTTPS administration. Both web listeners default to off.
 *   **Observability:** Built-in HTTP server for **JSON metrics** (`/metrics`) and Health Checks (`/health`).
 *   **Resilience:**
     *   Panic recovery middleware.
@@ -154,7 +159,9 @@ The proxy removes upstream EDNS padding and limits UDP replies to the client's a
 
 ### WireGuard dashboard
 
-See [dashboard setup and access controls](docs/dashboard.md) to enable the personal page at `http://10.99.0.1/`. It keeps recent blocks and counters in memory for each eligible tunnel address. Expand a [block explanation](docs/dashboard.md#understand-a-block) to see the evidence recorded at the time of the request. A separate HTTPS listener provides policy management and aggregate diagnostics. Admin access requires SQLite, an explicit admin CIDR, a certificate and a password hash. Configure host ingress on wg0 before enabling either listener.
+See [dashboard setup and access controls](docs/dashboard.md) to enable the personal page at `http://10.99.0.1/`. It keeps recent blocks and counters in memory for each eligible tunnel address. Expand a [block explanation](docs/dashboard.md#understand-a-block) to see the evidence recorded at the time of the request. With administration enabled, a peer can send one blocked domain to the administrator for review.
+
+The separate HTTPS dashboard includes a visual policy check, resolver timings, change history and one-click undo for the latest eligible edit. Test recurring rules at a chosen UTC time in Rules, Diagnostics or a profile draft. Admin access requires SQLite, an explicit admin CIDR, a certificate and a password hash. Configure host ingress on wg0 before enabling either listener.
 
 ### Optional SQLite storage
 
@@ -167,7 +174,7 @@ database:
   cleanup_interval: 1h
 ```
 
-Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **Schema 6** includes profiles, network assignments, independent default and profile list selections and scoped rules alongside the shared admin revision and display preference. It retains optional anonymous hourly statistics and upstream observations alongside list revisions, memberships, rules and update history. Both collection options default to off. DNS answers stay in memory and requests never wait for SQLite. See [statistics and privacy](docs/statistics.md) before enabling storage of blocked hostnames.
+Only `enabled` is needed to use the defaults shown. Use a clean absolute file path and a positive Go duration. Unknown fields in the database and resolver sections fail validation. **[Schema 7](internal/storage/migrations/007_filtering.sql)** adds recurring rule schedules and feed formats. It includes profiles, network assignments, independent default and profile list selections and scoped rules alongside the shared admin revision and display preference. It retains optional anonymous hourly statistics and upstream observations alongside list revisions, memberships, rules and update history. Both collection options default to off. DNS answers stay in memory and requests never wait for SQLite. See [statistics and privacy](docs/statistics.md) before enabling storage of blocked hostnames.
 
 Use a dedicated local directory owned by the service account (mode `0700`) with private files (`0600`). Keep the configuration and executable outside this directory. Each gateway needs its own database. The service holds an exclusive lock on `<path>.lock` while running. Leave the lock file in place after shutdown.
 
@@ -230,6 +237,10 @@ make deps
 # Run tests with race detection and coverage
 make test
 
+# Measure DNS and million-entry blocklist performance locally
+make bench
+make bench-lists
+
 # Test deployment recovery using temporary files and simulated service management
 make test-deploy
 
@@ -241,6 +252,12 @@ make format
 
 # Build binary locally (to verify compilation)
 make build
+
+# Run the complete local release checks, including both Linux packages
+make release-check
+
+# Exercise a real isolated WireGuard peer and systemd service after packaging
+make test-wireguard
 ```
 
 ## Deployment
@@ -392,7 +409,7 @@ Digest pinning fixes the selected content; signature verification checks its pub
 
 ## Observability
 
-The sample configuration exposes `/health` and `/metrics` on `127.0.0.1:8080`. Health reports listener readiness. Use `-checkDNS` for upstream connectivity.
+The sample configuration exposes `/health` and `/metrics` on `127.0.0.1:8080`. Health reports listener readiness. Use `-checkDNS` to test upstream connectivity over both DNS transports. Loopback root NS probes bypass the local answer cache.
 
 The [statistics guide](docs/statistics.md) explains confirmed blocks, inferred blocks, failures and the four legacy metrics. `confirmed_block_percentage` uses admitted requests, including cache hits. Ordinary NXDOMAIN answers count as ordinary lookups. The following example enables anonymous hourly storage with SQLite while leaving named observations off.
 
@@ -419,3 +436,8 @@ With SQLite enabled, `/metrics` also includes a `database` object with `schema_v
 *   `config.yml`: Runtime configuration.
 *   `Containerfile`: Runtime image for the static Linux executable.
 *   `deploy.yaml.example`: Podman/Quadlet deployment template for dryaf/deploy.
+
+## License
+
+DNS Filter is licensed under the [Apache License, Version 2.0](LICENSE).
+Release archives include dependency licenses and notices in `THIRD-PARTY.txt`.

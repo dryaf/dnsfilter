@@ -190,3 +190,114 @@ details pre { max-height: 22rem; overflow: auto; padding: 12px; background: #f3f
 .severity-Critical { background: #ffebea; color: #982321 }
 #health summary { padding: 4px 0; overflow-wrap: anywhere }
 #health details + details { border-top: 1px solid var(--edge); padding-top: 10px }
+
+/* The scale and bars share a baseline. Each column has a plain-text
+   equivalent in the counts table, including on touch screens. */
+.activity { --requests: #9abfd9; --blocks: #00796a }
+.activity + .columns, .operational + .stats { margin-top: 20px }
+.activity p, .resolver p { font-size: 14px }
+.legend { display: flex; gap: 16px; font-size: 13px; font-weight: 600 }
+.legend span::before {
+  content: ""; display: inline-block; width: 10px; height: 10px;
+  margin-right: 7px; background: var(--requests); border-radius: 3px;
+}
+.legend span + span::before { background: var(--blocks) }
+.plot {
+  height: 144px; display: flex; margin: 28px 0 34px;
+  color: var(--muted); font-size: 12px;
+  background: repeating-linear-gradient(to top, var(--edge) 0 1px, transparent 1px 25%);
+  border-top: 1px solid var(--edge);
+}
+.scale { padding-right: 10px; background: white; display: flex; flex-direction: column; justify-content: space-between }
+.scale span { line-height: 1; margin: -6px 0; text-align: right }
+.bar-slot { flex: 1; text-align: center; min-width: 0 }
+.bar-slot svg { display: block; width: min(68%, 48px); height: 100%; margin: 0 auto 6px; fill: var(--requests) }
+.bar-slot .blocks { fill: var(--blocks) }
+.bar-slot:hover { background: #186c8012 }
+.bar-slot:hover svg { filter: brightness(.9) }
+.activity details { font-size: 14px; margin: 0 }
+.activity summary { padding-top: 6px; width: fit-content }
+.activity .scroll { max-height: 320px }
+.activity th { position: sticky; top: 0; background: white }
+.search label:first-child { flex: 1 1 150px }
+.search a { padding: 10px 0; font-size: 14px }
+.share { margin: 12px 0 }
+.share button { margin-top: 10px }
+.events { table-layout: fixed }
+.events th:first-child { width: 37% }
+.events th:last-child { width: 106px }
+.resolver {
+  display: grid; grid-template-columns: 2fr repeat(3, 1fr); align-items: center;
+  gap: 12px; margin-top: 18px; border-top: 1px solid var(--edge); padding-top: 18px;
+}
+.resolver div { min-width: 0; overflow-wrap: anywhere }
+.resolver div > span { display: block; color: var(--muted); font-size: 13px }
+.resolver .tag { margin-top: 0; font-size: 14px }
+.trace {
+  display: grid; grid-template-columns: repeat(auto-fit,minmax(min(210px,100%),1fr)); margin: 24px 0 0;
+  padding: 0; list-style: none; gap: 12px; counter-reset: step;
+}
+.trace li {
+  background: #edf6f5; border-radius: 10px; padding: 16px; counter-increment: step;
+  overflow-wrap: anywhere; color: #15574f;
+}
+.trace li::before {
+  content: counter(step); font-weight: 650; display: inline-grid; place-items: center;
+  width: 24px; height: 24px; border-radius: 50%; background: #fff; margin-right: 7px; font-size: 13px;
+}
+.trace p { font-size: 14px; color: inherit }
+.trace .stop { background: #fff1d7; color: #78440a }
+#recent, #simulate { scroll-margin-top: 12px }
+@media (max-width: 760px) {
+  nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; margin: 8px 0 20px }
+  nav a { font-size: 14px; text-align: center; letter-spacing: -.3px }
+  nav a[aria-current] { background: #e0f1ee; border-radius: 6px 6px 0 0 }
+  .resolver { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+  .resolver div:first-child { grid-column: 1/-1 }
+  .resolver b { font-size: 14px }
+  .trace { grid-template-columns: 1fr }
+  input, select { font-size: 16px }
+  .activity summary { padding: 12px 0 6px }
+}
+@media (max-width: 560px) {
+  .bar { gap: 6px; padding: 12px 0 }
+  .tools { gap: 8px }
+  .tools a + .private { display: none }
+  nav a { font-size: 12px }
+  .heading { gap: 10px }
+  .heading p, .activity p { font-size: 13px }
+  .heading > div:first-child { flex: 1 1 180px }
+  .heading > .button { padding: 8px 12px }
+  .heading > .button svg { display: none }
+  .plot { height: 112px; font-size: 11px; margin-top: 20px; margin-bottom: 22px }
+  .legend { font-size: 12px; gap: 10px }
+  .activity th { white-space: normal; font-size: 10px; letter-spacing: 0; overflow-wrap: anywhere }
+  .activity td:first-child { min-width: 56px }
+  .activity .empty { padding: 24px 0 }
+  .search label:first-child { flex-basis: 100% }
+  .search label + label { flex: 1; min-width: 130px }
+  .rule .actions { margin: 0 }
+  .row button { flex-grow: 1 }
+  .row.search button { flex-grow: 0 }
+  .stats div { overflow-wrap: anywhere }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+}
+
+.schedule {
+  width: 100%; margin: 12px 0 0; border-radius: 10px;
+  padding: 12px 16px; background: #f3f6f9; min-width: 0;
+}
+.schedule summary { font-size: 15px }
+.schedule summary span { margin-left: 6px; white-space: nowrap }
+.schedule p { font-size: 14px }
+.weekdays { display: flex; gap: 6px 16px; flex-wrap: wrap; margin-top: 10px }
+.weekdays .check { width: auto; gap: 6px }
+.schedule .row { margin-top: 8px }
+.schedule .row label { width: auto; min-width: 0 }
+.schedule input[type=time], input[type=datetime-local] { min-width: 0; max-width: 100% }
+@media (max-width: 560px) {
+  .schedule { padding: 12px }
+  .schedule .row label { flex: 1 1 124px }
+  .weekdays { gap: 0 12px }
+  .weekdays .check { width: 62px }
+}

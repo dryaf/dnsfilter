@@ -93,7 +93,10 @@ func TestResolver_DoH_Integration(t *testing.T) {
 
 		body, _ := io.ReadAll(r.Body)
 		reqMsg := new(dns.Msg)
-		reqMsg.Unpack(body)
+		if err := reqMsg.Unpack(body); err != nil {
+			t.Error(err)
+			return
+		}
 
 		// Create a DNS response
 		respMsg := new(dns.Msg)
@@ -105,7 +108,9 @@ func TestResolver_DoH_Integration(t *testing.T) {
 
 		packed, _ := respMsg.Pack()
 		w.Header().Set("Content-Type", "application/dns-message")
-		w.Write(packed)
+		if _, err := w.Write(packed); err != nil {
+			t.Error(err)
+		}
 	}))
 	defer ts.Close()
 
@@ -147,7 +152,9 @@ func TestResolver_DoH_Integration(t *testing.T) {
 func TestResolver_DoH_GarbageResponse(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Return garbage bytes
-		w.Write([]byte("this is not a dns packet"))
+		if _, err := w.Write([]byte("this is not a dns packet")); err != nil {
+			t.Error(err)
+		}
 	}))
 	defer ts.Close()
 
@@ -501,7 +508,7 @@ func TestDoHDialHonorsCancellation(t *testing.T) {
 	cancel()
 	conn, err := resolver.httpsClient.Transport.(*http.Transport).DialContext(ctx, "tcp", "resolver.example:443")
 	if conn != nil {
-		conn.Close()
+		_ = conn.Close()
 		t.Error("cancelled dial opened a connection")
 	}
 	if !errors.Is(err, context.Canceled) {

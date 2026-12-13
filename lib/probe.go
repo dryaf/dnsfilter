@@ -4,10 +4,21 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/miekg/dns"
 )
+
+// Both the UDP and TCP loopback probes need a fresh exchange. Peer queries
+// for the same RRset still use the cache and count toward activity.
+func isReadinessProbe(r *dns.Msg, ip netip.Addr) bool {
+	if !ip.IsLoopback() || r.Response || r.Opcode != dns.OpcodeQuery || len(r.Question) != 1 {
+		return false
+	}
+	q := r.Question[0]
+	return q.Name == "." && q.Qtype == dns.TypeNS && q.Qclass == dns.ClassINET
+}
 
 // CheckDNS verifies that both local DNS transports can resolve the root NS set.
 // It uses the same unavailable-address fallback as the service and binds the
@@ -61,7 +72,11 @@ func probeDNSNetwork(ctx context.Context, network, address string, source net.IP
 	if err != nil {
 		return fmt.Errorf("%s DNS probe failed: %w", network, err)
 	}
-	if reply == nil || reply.Rcode != dns.RcodeSuccess || len(reply.Question) != 1 || reply.Question[0] != query.Question[0] {
+	return validateProbe(network, query, reply)
+}
+
+func validateProbe(network string, query, reply *dns.Msg) error {
+	if reply == nil || !reply.Response || reply.Opcode != query.Opcode || reply.Rcode != dns.RcodeSuccess || len(reply.Question) != 1 || reply.Question[0] != query.Question[0] {
 		return fmt.Errorf("%s DNS probe did not receive a successful complete answer", network)
 	}
 	// Truncation is a valid UDP result. The caller still requires the following
@@ -69,8 +84,12 @@ func probeDNSNetwork(ctx context.Context, network, address string, source net.IP
 	if network == "udp" && reply.Truncated {
 		return nil
 	}
-	if reply.Truncated || len(reply.Answer) == 0 {
-		return fmt.Errorf("%s DNS probe did not receive a complete answer", network)
+	if !reply.Truncated {
+		for _, rr := range reply.Answer {
+			if ns, ok := rr.(*dns.NS); ok && ns.Hdr.Name == "." && ns.Hdr.Class == dns.ClassINET {
+				return nil
+			}
+		}
 	}
-	return nil
+	return fmt.Errorf("%s DNS probe did not receive a complete root NS answer", network)
 }

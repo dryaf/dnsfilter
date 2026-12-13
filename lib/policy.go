@@ -15,7 +15,7 @@ import (
 	"github.com/dryaf/dnsfilter/internal/policy"
 )
 
-// One snapshot determines the cache namespace, upstream path and CNAME checks
+// One snapshot determines the cache namespace, upstream path and alias checks
 // for this request, even if a refresh publishes while a resolver is running.
 type lookupPlan struct {
 	snapshot               *policy.Snapshot
@@ -131,8 +131,8 @@ func signed(m *dns.Msg) bool {
 	return false
 }
 
-func ttlUntil(expiry int64) uint32 {
-	remaining := max(0, time.Until(time.Unix(expiry, 0))/time.Second)
+func (p *DNSFilter) ttlUntil(expiry int64) uint32 {
+	remaining := max(0, time.Unix(expiry, 0).Sub(p.now())/time.Second)
 	return uint32(min(remaining, 1<<32-1))
 }
 
@@ -146,7 +146,7 @@ func (p *DNSFilter) blocked(req *dns.Msg, expiry int64) *dns.Msg {
 		ttl = uint32(seconds)
 	}
 	if expiry != 0 {
-		ttl = min(ttl, ttlUntil(expiry))
+		ttl = min(ttl, p.ttlUntil(expiry))
 	}
 	reply := new(dns.Msg).SetRcode(req, dns.RcodeNameError)
 	reply.AuthenticatedData = false
@@ -193,7 +193,7 @@ func (p *DNSFilter) finish(req *dns.Msg, result resolution, pl lookupPlan) (reso
 			return refused(req), false
 		}
 		block := p.local(req, deny, expiry)
-		block.cached = result.cached
+		block.cached, block.coalesced = result.cached, result.coalesced
 		block.decision.alias = true
 		for _, source := range result.decision.matches {
 			block.decision.match(source)
@@ -204,7 +204,7 @@ func (p *DNSFilter) finish(req *dns.Msg, result resolution, pl lookupPlan) (reso
 		if signed(result.msg) || signed(req) {
 			return refused(req), false
 		}
-		limitResponseTTL(result.msg, ttlUntil(expiry))
+		limitResponseTTL(result.msg, p.ttlUntil(expiry))
 	}
 	return result, true
 }
@@ -223,23 +223,21 @@ func (p *DNSFilter) resolve(ctx context.Context, r *dns.Msg, logger *slog.Logger
 		return resolution{}, errors.New("local policy unavailable")
 	}
 	var cacheKey string
-	if useCache && p.Cache != nil {
+	if useCache && p.Cache != nil && !isReadinessProbe(r, ip) {
 		cacheKey = pl.cacheKey(p.Cache.GenerateRequestKey(r))
-		if cached, d := p.Cache.get(cacheKey); cached != nil {
-			atomic.AddUint64(&p.stats.CacheHits, 1)
-			cached.Id = r.Id
-			result, _ := p.finish(r, resolution{msg: cached, decision: d, cached: true}, pl)
-			return result, nil
-		}
 	}
+	if cacheKey != "" {
+		return p.resolveCached(ctx, r, logger, pl, cacheKey)
+	}
+	return p.uncached(ctx, r, logger, pl)
+}
+
+func (p *DNSFilter) uncached(ctx context.Context, r *dns.Msg, logger *slog.Logger, pl lookupPlan) (resolution, error) {
 	answer, err := p.upstream(ctx, r, logger, pl)
 	if err != nil {
 		return resolution{}, err
 	}
-	result, cacheable := p.finish(r, answer, pl)
-	if cacheKey != "" && cacheable {
-		p.Cache.set(cacheKey, result.msg, result.decision)
-	}
+	result, _ := p.finish(r, answer, pl)
 	return result, nil
 }
 
@@ -247,20 +245,39 @@ func (p *DNSFilter) aliasPolicy(msg *dns.Msg, pl lookupPlan) (policy.Decision, i
 	expiry := pl.decision.Expires
 	var deny policy.Decision
 	for _, rr := range msg.Answer {
-		alias, ok := rr.(*dns.CNAME)
-		if !ok || p.Config.whitelisted(alias.Target) {
+		target := aliasTarget(rr)
+		if target == "" || target == "." || p.Config.whitelisted(target) {
 			continue
 		}
-		d := pl.snapshot.MatchProfile(alias.Target, pl.public, p.now().Unix(), pl.profile)
+		d := pl.snapshot.MatchProfile(target, pl.public, p.now().Unix(), pl.profile)
 		expiry = sooner(expiry, d.Expires)
 		if d.Action == "deny" {
 			deny.Action = "deny"
 			if d.Custom && (!deny.Custom || !d.ProfileRule) {
 				deny.Custom = true
+				deny.Winner = d.Winner
 				deny.ProfileRule = d.ProfileRule
 			}
 			deny.Sources = append(deny.Sources, d.Sources...)
 		}
 	}
 	return deny, expiry
+}
+
+// In HTTPS and SVCB records only priority zero denotes AliasMode. A
+// ServiceMode endpoint is one of potentially many alternatives.
+func aliasTarget(rr dns.RR) string {
+	switch a := rr.(type) {
+	case *dns.CNAME:
+		return a.Target
+	case *dns.HTTPS:
+		if a.Priority == 0 {
+			return a.Target
+		}
+	case *dns.SVCB:
+		if a.Priority == 0 {
+			return a.Target
+		}
+	}
+	return ""
 }

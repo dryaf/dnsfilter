@@ -16,7 +16,7 @@ const adminCookie = "__Host-dnsfilter"
 const sessionTTL = 15 * time.Minute
 
 type session struct {
-	undo          *ruleUndo
+	undo          *changeUndo
 	ip            netip.Addr
 	expires       time.Time
 	csrf          string
@@ -33,6 +33,7 @@ type adminAuth struct {
 	hash      password.Hash
 	now       func() time.Time
 	sessions  map[string]session
+	history   []dashboardChange
 	failures  map[netip.Addr]attemptWindow
 	global    attemptWindow
 	verifying chan struct{}
@@ -195,7 +196,7 @@ func (d *dashboard) adminPost(w http.ResponseWriter, r *http.Request, s session,
 	case "/admin/logout":
 		d.auth.logout(w, r, id)
 	case "/admin/profiles":
-		d.editProfiles(w, r, s)
+		d.editProfiles(w, r, s, id)
 	case "/admin/diagnose", "/admin/rules", "/admin/observations":
 		d.adminView(w, r, s)
 	case "/admin/edit":

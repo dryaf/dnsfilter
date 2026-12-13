@@ -123,6 +123,9 @@ func profileValues(doc policy.ProfileSet) map[string]string {
 			if r.Expires > 0 {
 				expires = "Until " + time.Unix(r.Expires, 0).UTC().Format("02 Jan 2006 15:04:05 UTC")
 			}
+			if r.Schedule != "" {
+				expires += " · " + r.Schedule + " UTC"
+			}
 			action := "Block"
 			if r.Action == "allow" {
 				action = "Allow"

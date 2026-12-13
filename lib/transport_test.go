@@ -49,8 +49,15 @@ func TestResolverTransportConfiguration(t *testing.T) {
 }
 
 func TestStandardDNSUpstreams(t *testing.T) {
-	for _, mode := range []string{"udp", "tcp", "udp with TCP fallback"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol string
+		udp, tcp       int32
+	}{
+		{"udp", "udp", 1, 0},
+		{"tcp", "tcp", 0, 1},
+		{"udp with TCP fallback", "udp", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			tcp, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -68,7 +75,7 @@ func TestStandardDNSUpstreams(t *testing.T) {
 					tcpQueries.Add(1)
 				} else {
 					udpQueries.Add(1)
-					if mode == "udp with TCP fallback" {
+					if tc.name == "udp with TCP fallback" {
 						reply.Truncated = true
 						reply.Answer = nil
 					}
@@ -77,26 +84,8 @@ func TestStandardDNSUpstreams(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			for _, server := range []*dns.Server{{Listener: tcp, Handler: handler}, {PacketConn: udp, Handler: handler}} {
-				started := make(chan struct{})
-				done := make(chan error, 1)
-				server.NotifyStartedFunc = func() { close(started) }
-				go func() { done <- server.ActivateAndServe() }()
-				<-started
-				t.Cleanup(func() {
-					if err := server.Shutdown(); err != nil {
-						t.Error(err)
-					}
-					if err := <-done; err != nil {
-						t.Error(err)
-					}
-				})
-			}
-			protocol := "udp"
-			if mode == "tcp" {
-				protocol = "tcp"
-			}
-			resolver := &Resolver{Addr: tcp.Addr().String(), Protocol: protocol}
+			startTestUpstreams(t, tcp, udp, handler)
+			resolver := &Resolver{Addr: tcp.Addr().String(), Protocol: tc.protocol}
 			if err := resolver.LoadAndValidate(false); err != nil {
 				t.Fatal(err)
 			}
@@ -107,14 +96,27 @@ func TestStandardDNSUpstreams(t *testing.T) {
 			if err != nil || reply == nil || reply.Truncated || len(reply.Answer) != 1 {
 				t.Fatalf("plain DNS exchange failed: response=%v error=%v", reply, err)
 			}
-			wantUDP, wantTCP := int32(1), int32(0)
-			if mode == "tcp" {
-				wantUDP, wantTCP = 0, 1
-			} else if mode == "udp with TCP fallback" {
-				wantTCP = 1
+			if udpQueries.Load() != tc.udp || tcpQueries.Load() != tc.tcp {
+				t.Fatalf("UDP/TCP queries=%d/%d, want=%d/%d", udpQueries.Load(), tcpQueries.Load(), tc.udp, tc.tcp)
 			}
-			if udpQueries.Load() != wantUDP || tcpQueries.Load() != wantTCP {
-				t.Fatalf("UDP/TCP queries=%d/%d, want=%d/%d", udpQueries.Load(), tcpQueries.Load(), wantUDP, wantTCP)
+		})
+	}
+}
+
+func startTestUpstreams(t *testing.T, tcp net.Listener, udp net.PacketConn, handler dns.Handler) {
+	t.Helper()
+	for _, server := range []*dns.Server{{Listener: tcp, Handler: handler}, {PacketConn: udp, Handler: handler}} {
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		server.NotifyStartedFunc = func() { close(started) }
+		go func() { done <- server.ActivateAndServe() }()
+		<-started
+		t.Cleanup(func() {
+			if err := server.Shutdown(); err != nil {
+				t.Error(err)
+			}
+			if err := <-done; err != nil {
+				t.Error(err)
 			}
 		})
 	}

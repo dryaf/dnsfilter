@@ -1,0 +1,19 @@
+# Unprivileged, local-only DNS. Use a provider you trust.
+listen_addr: 127.0.0.1:5300
+metrics_addr: 127.0.0.1:8080
+allowed_clients: []
+request_timeout: 4s
+cache_size: 10000
+filter_malware: true
+
+resolver_anti_malware:
+  name: cloudflare-dns.com
+  protocol: https
+  addr: 1.1.1.2:443
+  url: https://1.1.1.2/dns-query
+
+resolver_unfiltered:
+  name: cloudflare-dns.com
+  protocol: https
+  addr: 1.1.1.1:443
+  url: https://1.1.1.1/dns-query

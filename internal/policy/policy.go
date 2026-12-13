@@ -106,10 +106,12 @@ type key struct {
 
 // Rule identifies a custom exception or block.
 type Rule struct {
-	Domain  string `json:"domain" yaml:"domain"`
-	Scope   string `json:"scope" yaml:"scope"`
-	Action  string `json:"action" yaml:"action"`
-	Expires int64  `json:"expires_unix,omitempty" yaml:"expires_unix,omitempty"`
+	Domain   string `json:"domain" yaml:"domain"`
+	Scope    string `json:"scope" yaml:"scope"`
+	Action   string `json:"action" yaml:"action"`
+	Expires  int64  `json:"expires_unix,omitempty" yaml:"expires_unix,omitempty"`
+	Schedule string `json:"schedule,omitempty" yaml:"schedule,omitempty"`
+	window   weeklyWindow
 }
 
 // Decision is valid until Expires, or indefinitely when it is zero.
@@ -132,8 +134,15 @@ type Snapshot struct {
 
 // Keep membership and default scope together across partial snapshot rebuilds.
 type listIndex struct {
-	members  map[key][]string
+	members  map[key]*membership
 	defaults map[string]bool
+}
+
+// A source shares one tail node across all its single-source names.
+// Only overlapping memberships need an additional node per name.
+type membership struct {
+	source string
+	next   *membership
 }
 
 func (idx listIndex) selected(sel Selection) map[string]bool {
@@ -166,14 +175,12 @@ func (s *Snapshot) MatchProfile(name string, public bool, now int64, sel Selecti
 		}
 	}
 	var result Decision
-	var local Rule
+	var global, local ruleMatch
 	selected := s.lists.selected(sel)
 	for k := (key{name, false}); k.Name != ""; {
-		if result.Winner.Action == "" {
-			result.Winner = activeRule(s.rules, k, now)
-		}
-		if local.Action == "" {
-			local = activeRule(sel.rules, k, now)
+		global.consider(s.rules, k, now)
+		if global.winner.Action == "" {
+			local.consider(sel.rules, k, now)
 		}
 		if public {
 			result.addSources(s.lists.members[k], selected)
@@ -184,21 +191,22 @@ func (s *Snapshot) MatchProfile(name string, public bool, now int64, sel Selecti
 			_, k.Name, _ = strings.Cut(k.Name, ".")
 		}
 	}
-	if result.Winner.Action == "" && local.Action != "" {
-		result.Winner = local
-		result.ProfileRule = true
+	result.Winner, result.Expires = global.winner, global.until
+	if result.Winner.Action == "" {
+		result.Winner = local.winner
+		result.ProfileRule = local.winner.Action != ""
+		result.Expires = earlier(result.Expires, local.until)
 	}
 	if result.Winner.Action != "" {
 		result.Custom = true
 		result.Action = result.Winner.Action
-		result.Expires = result.Winner.Expires
 	} else if len(result.Sources) > 0 {
 		result.Action = "deny"
 	}
 	return result
 }
 
-func activeRule(rules map[key]Rule, k key, now int64) Rule {
+func unexpiredRule(rules map[key]Rule, k key, now int64) Rule {
 	r := rules[k]
 	if r.Expires != 0 && r.Expires <= now {
 		return Rule{}
@@ -206,8 +214,9 @@ func activeRule(rules map[key]Rule, k key, now int64) Rule {
 	return r
 }
 
-func (d *Decision) addSources(ids []string, selected map[string]bool) {
-	for _, id := range ids {
+func (d *Decision) addSources(ids *membership, selected map[string]bool) {
+	for node := ids; node != nil; node = node.next {
+		id := node.source
 		if selected[id] && !slices.Contains(d.Sources, id) {
 			d.Sources = append(d.Sources, id)
 		}

@@ -175,7 +175,7 @@ func (s *Store) initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return s.upgrade(ctx, schemaVersion, migrations)
+	return s.upgrade(ctx, SchemaVersion, migrations)
 }
 
 func (s *Store) upgrade(ctx context.Context, target int, files fs.FS) error {
@@ -257,7 +257,7 @@ func freeSpace(dir string) (uint64, error) {
 }
 
 func (s *Store) sample() error {
-	m := Metrics{SchemaVersion: schemaVersion}
+	m := Metrics{SchemaVersion: SchemaVersion}
 	if old := s.status.Load(); old != nil {
 		m = *old
 	}

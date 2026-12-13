@@ -1,10 +1,10 @@
 # Filtering profiles by network
 
-The gateway selects filtering policies by WireGuard tunnel address. v0.8.0 adds a guided editor and draft comparison to the existing HTTPS admin page. It keeps schema 6 and the same CLI document format. All peers start on the default policy. Routing by profile is opt-in. The [personal dashboard](dashboard.md) is optional.
+The gateway selects filtering policies by WireGuard tunnel address. The HTTPS admin page includes a guided editor and draft comparison. v0.13.0 adds an optional weekly schedule to each rule. All peers start on the default policy. Routing by profile is opt-in. The [personal dashboard](dashboard.md) is optional.
 
 ## Enable routing
 
-1. [Back up the database](../README.md#database-checks-and-recovery), binary and configuration before upgrading. With SQLite enabled, startup or an offline command upgrades the database to [schema 6](../internal/storage/migrations/006_list_scope.sql) and creates a verified pre-upgrade snapshot. A downgrade needs the matching older database.
+1. [Back up the database](../README.md#database-checks-and-recovery), binary and configuration before upgrading. With SQLite enabled, startup or an offline command upgrades the database to [schema 7](../internal/storage/migrations/007_filtering.sql) and creates a verified pre-upgrade snapshot. A downgrade needs the matching older database.
 2. Keep the existing resolver definitions and merge the following settings into the service configuration. Use your actual WireGuard CIDRs. If you have enabled the dashboard, preserve its separate access restrictions.
 
 ```yaml
@@ -28,7 +28,9 @@ Sign in to [HTTPS administration](dashboard.md#enable-optional-administration) a
 4. To block a domain for one group, choose **Add rule** on its profile. Select **Block** or **Allow**, then choose the scope. New rules cover just the entered name for 15 minutes by default. **Add and preview** fixes the expiry in UTC. **Keep editing** preserves that time. Choose **Permanent** explicitly for a lasting change. Global rules still take precedence.
 5. Choose **Preview changes**. Under **Test this draft**, enter the device address and optionally a domain, then choose **Compare policies**. Look for the winning prefix and effective settings in **Saved** and **Proposed**. Test `10.99.0.69` and `10.99.0.70` to check the exception. Only **Apply changes** writes the complete draft to SQLite. **Discard draft** leaves the saved version intact.
 
-**Check a device** opens the same comparison without requiring an edit. A refused IP stops the test. The simulation makes no upstream requests, reads no peer histories and changes no cache entries or counters. It cannot predict an upstream response or an unknown DNS alias. With routing off, both sides use gateway defaults.
+Expand **Repeat on a schedule** to set starting weekdays and UTC times. For example, add `schedule: "mon,tue,wed,thu,fri@18:00-20:00"` alongside a rule’s `action` in the YAML below to restrict it to weekday evenings. Omit the schedule to keep a rule continuous. A separate `expires_unix` deadline limits the whole rule. See [schedule syntax and precedence](local-filtering.md#schedule-a-rule).
+
+**Check a device** opens the same comparison without requiring an edit. Use **Test time** to compare saved and proposed rules at the same UTC instant, including overnight windows. A refused IP stops the test. The simulation makes no upstream requests, reads no peer histories and changes no cache entries or counters. It cannot predict an upstream response or an unknown DNS alias. With routing off, both sides use gateway defaults.
 
 **Changing a network** — Review warnings for networks outside the DNS access list or fully covered by smaller assignments. Removing `10.99.0.70/32` exposes the work policy. Disabling work leaves its assignments in place and falls back to the gateway default. Deleting a profile requires removing or reassigning its networks in the draft first. Use **View rules** to remove a rule before replacing it.
 
@@ -91,7 +93,7 @@ Use whole decimal seconds for `expires_unix`. Explicit nulls, fractional values 
 
 Omitting `primary` or `ads` means `inherit`. An explicit choice can reduce filtering, including selecting an unfiltered primary. Review both fields before applying a change. All referenced resolver roles must exist when submitting profiles, including inactive ones. Keep list references valid even when profile routing is switched off.
 
-The exact YAML whitelist wins first and bypasses all filtering. Global custom rules win next, even over more specific profile rules. Profile rules then precede list checks. Within each scope of administration, exact beats suffix, and the longest matching suffix wins. An allow skips ad filtering while retaining the selected primary. A deny blocks locally. The same selection travels through cache lookup, upstream attribution and CNAME target checks. Temporary exceptions cap the returned lifetime. Previously cached answers on a device can remain until their TTL expires.
+The exact YAML whitelist wins first and bypasses all filtering. Global custom rules win next, even over more specific profile rules. Profile rules then precede list checks. Within each scope of administration, exact beats suffix, and the longest matching suffix wins. An allow skips ad filtering while retaining the selected primary. A deny blocks locally. The same selection travels through cache lookup, upstream attribution and CNAME, HTTPS and SVCB alias checks. Temporary exceptions cap the returned lifetime. Previously cached answers on a device can remain until their TTL expires.
 
 ## Review and apply
 

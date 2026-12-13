@@ -167,13 +167,16 @@ func TestOneReasonForMultipleMatches(t *testing.T) {
 	if err != nil || msg.decision.source != "custom" || strings.Join(msg.decision.matches, ",") != "custom,list:ads" {
 		t.Fatalf("local attribution %+v %v", msg.decision, err)
 	}
-	pair := []resolveResult{{msg: negative(q, 15)}, {msg: negative(q, 17)}}
-	got := selected(pair, 0, "malware").decision
+	pair := []resolveResult{
+		{decision: classify(negative(q, 15), "malware")},
+		{decision: classify(negative(q, 17), "ads")},
+	}
+	got := selected(pair, 0).decision
 	if got.ede != 15 || got.source != "malware" || strings.Join(got.matches, ",") != "malware,ads" {
 		t.Fatalf("upstream attribution %+v", got)
 	}
-	pair[0].msg = negative(q, 0)
-	if got = selected(pair, 0, "malware").decision; got.outcome != ordinary {
+	pair[0].decision = classify(negative(q, 0), "malware")
+	if got = selected(pair, 0).decision; got.outcome != ordinary {
 		t.Fatalf("unselected EDE: %+v", got)
 	}
 }
@@ -246,10 +249,13 @@ func TestQueueDropsAndOptIn(t *testing.T) {
 	result.cached = true
 	c.submit(q, result, time.Now())
 	result.cached = false
+	result.coalesced = true
+	c.submit(q, result, time.Now())
+	result.coalesced = false
 	result.decision = decision{outcome: inferred, source: "ads"}
 	c.submit(q, result, time.Now())
 	if len(c.queue) != 0 {
-		t.Fatal("cache hit or inference persisted")
+		t.Fatal("cache hit, coalesced request or inference persisted")
 	}
 }
 

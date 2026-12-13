@@ -14,8 +14,12 @@
 <a href="/admin/rules" {{if eq .Tab "/rules"}}aria-current="page"{{end}}>Rules</a>
 <a href="/admin/profiles" {{if eq .Tab "/profiles"}}aria-current="page"{{end}}>Profiles</a>
 <a href="/admin/diagnostics" {{if eq .Tab "/diagnostics"}}aria-current="page"{{end}}>Diagnostics</a>
+<a href="/admin/requests" {{if eq .Tab "/requests"}}aria-current="page"{{end}}>Requests{{if .Pending}} <span class="count">{{.Pending}}</span>{{end}}</a>
+<a href="/admin/history" {{if eq .Tab "/history"}}aria-current="page"{{end}}>History</a>
 </nav>
 {{if .Preview}}{{template "preview" .}}
+{{else if eq .Tab "/requests"}}{{template "requests" .}}
+{{else if eq .Tab "/history"}}{{template "history" .}}
 {{else if eq .Tab "/profiles"}}{{template "profiles" .}}
 {{else if eq .Tab "/rules"}}{{template "rules" .}}
 {{else if eq .Tab "/observations"}}{{template "observations" .}}
@@ -26,12 +30,14 @@
 
 {{define "overview"}}<div class="heading"><div><h1>Gateway overview</h1><p>Since startup · {{.Mode}} mode · Policy revision {{.Revision}}</p></div><a href="/admin" class="button">Refresh</a></div>
 {{with .Health}}{{with index . 0}}
-<section><h2>Operational checks</h2>
+<section class="operational"><h2>Operational checks</h2>
 {{if or (eq .Severity "Warning") (eq .Severity "Critical")}}<p>{{template "severity" .}} <b>{{.Capability}}</b> · {{.Consequence}}</p><p>{{.Action}}</p>
 {{else if eq .Severity "Unknown"}}<p>Some checks have no recent evidence.</p>{{else}}<p>No current warnings in runtime checks.</p>{{end}}
 <a href="/admin/diagnostics#health">Review all checks</a></section>{{end}}{{end}}
 <div class="stats"><div>DNS requests<strong>{{.Stats.Admitted}}</strong></div><div>Confirmed blocks<strong class="teal">{{.Stats.Confirmed}}</strong></div>
 <div>Inferred blocks<strong>{{.Stats.Inferred}}</strong></div><div>Active dashboard peers<strong>{{.Clients}}</strong></div></div>
+{{template "activity" .Activity}}
+{{with .Week}}{{template "activity" .}}{{end}}
 <section><h2>Service health</h2><p>{{.CacheHits}} cache hits ({{printf "%.1f" .CacheRate}}%) · {{.Stats.Failures}} resolution failures · {{printf "%.1f" .Stats.Percentage}}% confirmed blocks</p>
 <p>SQLite schema {{.Database.SchemaVersion}} · {{.Database.WriteFailures}} write failures · {{.Database.MaintenanceFailures}} maintenance failures</p></section>
 <section><h2>List freshness</h2>{{range .Sources}}<p><b>{{.Name}}</b> · {{template "scope" .}} · {{if not .Enabled}}Disabled{{else if .Stale}}Needs update{{else}}Current{{end}} · Last success {{stamp .Success}}</p>{{else}}<p>No sources configured.</p>{{end}}</section>
@@ -66,12 +72,12 @@
 
 {{define "rules"}}<div class="heading"><div><h1>DNS rules</h1><p>Check the default policy without sending a DNS request. Use <a href="/admin/diagnostics">Diagnostics</a> for network profiles.</p></div></div>
 {{with .Undo}}<section class="note"><h2 role="status">Global rule {{if eq .Change.Action "revoke"}}removed{{else}}saved{{end}}</h2>
-<p>{{.Change.Domain}} · {{.Change.Scope}}{{if ne .Change.Action "revoke"}} · {{.Change.Action}} · {{if .Change.Expires}}Until {{stamp .Change.Expires}}{{else}}Permanent{{end}}{{end}}</p>
+<p>{{.Change.Domain}} · {{.Change.Scope}}{{if ne .Change.Action "revoke"}} · {{.Change.Action}} · {{if .Change.Schedule}}{{.Change.Schedule}} UTC · {{end}}{{if .Change.Expires}}Until {{stamp .Change.Expires}}{{else}}Permanent{{end}}{{end}}</p>
 <form class="row" action="/admin/edit" method="post">{{template "fields" $}}<button name="action" value="undo-rule" class="secondary">Undo last change</button></form></section>{{end}}
 <section><h2>Check a domain</h2><form class="row" action="/admin/rules" method="post">{{template "fields" .}}
-<label>Domain<input name="domain" value="{{.Domain}}" autocomplete="off" spellcheck="false" placeholder="example.org" required></label><button>Check policy</button></form>
+<label>Domain<input name="domain" value="{{.Domain}}" autocomplete="off" spellcheck="false" placeholder="example.org" required></label>{{template "test-at" .}}<button>Check policy</button></form>
 {{if .CheckProblem}}<p class="problem" role="alert">{{.CheckProblem}}</p>{{end}}
-{{if .Domain}}<p><b>{{.Domain}}</b> · {{if .Whitelisted}}YAML whitelist uses the unfiltered resolver.{{else if .Match.Action}}{{.Match.Action}}{{if .Match.Custom}} by custom rule{{end}}{{if .Match.Sources}} · Matching lists {{join .Match.Sources ", "}}{{end}}{{if .Match.Expires}} · Expires {{stamp .Match.Expires}}{{end}}{{else}}No local match. Upstream filters may still block this name.{{end}}</p>{{end}}</section>
+{{if .Domain}}<p><b>{{.Domain}}</b> · {{if .Whitelisted}}YAML whitelist uses the unfiltered resolver.{{else if .Match.Action}}{{.Match.Action}}{{if .Match.Custom}} by custom rule{{end}}{{if .Match.Sources}} · Matching lists {{join .Match.Sources ", "}}{{end}}{{else}}No local match. Upstream filters may still block this name.{{end}}</p>{{template "timing" .Match}}{{end}}</section>
 <section><h2>Add a global rule</h2><p><b>Applies to all clients, including every profile.</b> Global rules take priority over profile rules. Allow skips ad filtering and keeps the primary resolver. The YAML whitelist always wins.</p>
 {{if .RuleProblem}}<p class="problem" role="alert">{{.RuleProblem}}</p>{{end}}
 <form class="row" method="post" action="/admin/edit">{{template "fields" .}}
@@ -80,10 +86,11 @@
 <label>Scope<select name="scope"><option value="exact">This domain only</option><option value="suffix" {{if eq .Scope "suffix"}}selected{{end}}>Include subdomains</option></select></label>
 <label>Duration<input name="ttl" value="{{.TTL}}" placeholder="15m or 1h" autocomplete="off"></label>
 <label class="check"><input type="checkbox" name="permanent" value="yes" {{if .Permanent}}checked{{end}}> Permanent (ignore duration)</label>
+{{template "schedule" .}}
 <button name="action" value="save-rule">Save global rule</button></form></section>
-<section><h2>Active rules</h2>{{range .Rules}}<form class="rule" method="post" action="/admin/edit">{{template "fields" $}}
+<section><h2>Saved rules</h2>{{range .Rules}}<form class="rule" method="post" action="/admin/edit">{{template "fields" $}}
 <input type="hidden" name="domain" value="{{.Domain}}"><input type="hidden" name="scope" value="{{.Scope}}">
-<div><b>{{.Domain}}</b> · {{.Action}} · {{.Scope}}{{if .Expires}} · Until {{stamp .Expires}}{{end}}</div><button name="action" value="revoke" class="secondary">Revoke</button></form>{{else}}<p>No active rules.</p>{{end}}</section>{{end}}
+<div><b>{{.Domain}}</b> · {{.Action}} · {{.Scope}}{{if .Schedule}} · {{.Schedule}} UTC{{end}}{{if .Expires}} · Until {{stamp .Expires}}{{end}}{{if .Schedule}}<p>{{$.ScheduleStatus .}}</p>{{end}}</div><button name="action" value="revoke" class="secondary">Revoke</button></form>{{else}}<p>No saved rules.</p>{{end}}</section>{{end}}
 
 {{define "diagnostics"}}<div class="heading"><div><h1>Diagnostics</h1><p>Service state and aggregate evidence</p></div></div>
 <section id="health"><h2>Operational checks</h2><p>Runtime evidence only. Run <code>make doctor</code> for files and service status.</p>
@@ -92,7 +99,7 @@
 <p>{{.Consequence}}</p>{{if or (eq .Severity "Critical") (eq .Severity "Warning") (eq .Severity "Unknown")}}<p>{{.Action}} {{.Verify}}</p>{{end}}
 <p><code>{{.Code}}</code> · {{stamp .Observed}}</p></details>{{end}}</section>
 {{template "diagnose" .}}
-<section><h2>Resolvers</h2>{{range $name,$r:=.Resolvers}}<p><b>{{$name}}</b> · {{$r.Protocol}} · {{$r.State}} · {{stamp $r.Checked}}</p>{{end}}</section>
+{{template "resolvers" .}}
 <section><h2>Storage and updates</h2><p>Last successful maintenance {{stamp .Database.LastMaintenance}} · {{.Database.FreeBytes}} bytes free</p>
 <p>{{.Stats.QueueDrops}} queue drops · {{.Stats.WriteDrops}} dropped writes · {{.Stats.FlushErrors}} flush errors</p>
 <p><a href="/admin/lists">Review list updates</a></p></section>

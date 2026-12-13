@@ -1,0 +1,21 @@
+{{define "schedule"}}
+<details class="schedule" id="schedule" {{if .Started}}open{{end}}>
+  <summary>Repeat on a schedule <span class="neutral">Optional · UTC</span></summary>
+  <p>Select the days the rule starts. An earlier end time means the following day. Leave all fields empty to apply continuously.</p>
+  <div class="weekdays">
+    {{range .Weekdays}}<label class="check"><input type="checkbox" name="day" value="{{.}}" {{if $.Selected .}}checked{{end}}>{{.}}</label>{{end}}
+  </div>
+  <div class="row">
+    <label>Start · UTC<input type="time" name="from" value="{{.From}}"></label>
+    <label>End · UTC<input type="time" name="to" value="{{.To}}"></label>
+  </div>
+  <p>Duration limits the whole rule. Choose Permanent to repeat every week until revoked.</p>
+</details>
+{{end}}
+
+{{define "test-at"}}<label>Test time · UTC (optional)<input type="datetime-local" id="at" name="at" value="{{.TestAt}}"></label>{{end}}
+
+{{define "timing"}}
+{{if .Winner.Schedule}}<p>Schedule · {{.Winner.Schedule}} UTC</p>{{end}}
+{{if .Expires}}<p>Recheck policy at {{stamp .Expires}}</p>{{end}}
+{{end}}

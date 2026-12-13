@@ -13,6 +13,7 @@ import (
 )
 
 type resolverStatus struct {
+	resolverPerformance
 	Protocol, State string
 	Checked         int64
 }
@@ -20,16 +21,12 @@ type resolverStatus struct {
 func (c *Config) resolverStatus() map[string]resolverStatus {
 	status := make(map[string]resolverStatus)
 	for name, r := range c.Resolvers {
-		s := resolverStatus{Protocol: r.Protocol, State: "No exchanges yet"}
-		if r.lastExchange != nil {
-			s.Checked = r.lastExchange.Load()
-		}
-		if s.Checked > 0 {
-			s.State = "Replied"
-		}
-		if s.Checked < 0 {
+		last, window := r.health.recentExchanges()
+		s := resolverStatus{resolverPerformance: window.performance(), Protocol: r.Protocol, Checked: last.at, State: "No exchanges yet"}
+		if last.failed {
 			s.State = "Exchange failed"
-			s.Checked = -s.Checked
+		} else if last.at > 0 {
+			s.State = "Replied"
 		}
 		status[strings.TrimPrefix(name, "resolver_")] = s
 	}
@@ -37,7 +34,13 @@ func (c *Config) resolverStatus() map[string]resolverStatus {
 }
 
 type adminPage struct {
-	Health []Finding
+	Health       []Finding
+	HistoryEdits []dashboardChange
+	UndoRevision int64
+	Activity     activityChart
+	Week         *activityChart
+	Pending      int
+	Requests     map[string]string
 	policy.Settings
 	profilePage
 	rulePage
@@ -67,17 +70,12 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 	var err error
 	switch v.Tab {
 	case "":
-		v.Clients = d.peers.prune()
-		v.Stats = d.proxy.reporting.metrics()
-		v.CacheHits = v.Stats.cacheHits
-		if v.Stats.Admitted > 0 {
-			v.CacheRate = 100 * float64(v.CacheHits) / float64(v.Stats.Admitted)
-		}
-		v.Database = d.db.Metrics()
-		v.Sources = m.Sources()
-		if d.proxy.Config.Statistics.Hourly {
-			v.Hours, err = d.db.RecentHours(ctx, d.proxy.now(), v.HistoryRows)
-		}
+		err = d.gatewayOverview(ctx, &v)
+	case "/history":
+		v.HistoryEdits = d.auth.changes(v.HistoryRows)
+		v.UndoRevision = s.undoRevision(v.Revision)
+	case "/requests":
+		v.Requests = d.peers.pending()
 	case "/lists":
 		v.Sources = m.Sources()
 		v.Jobs, err = d.db.Updates(ctx, d.proxy.now(), v.HistoryRows)
@@ -114,9 +112,7 @@ func (d *dashboard) adminView(w http.ResponseWriter, r *http.Request, s session)
 		http.Error(w, "Data unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if v.Tab == "" || v.Tab == "/diagnostics" {
-		v.Health = d.proxy.runtimeReport(d.db).Findings
-	}
+
 	renderPage(w, "admin", v)
 }
 
@@ -130,16 +126,27 @@ func (d *dashboard) edit(w http.ResponseWriter, r *http.Request, s session, id s
 	action := r.PostForm.Get("action")
 	name := r.PostForm.Get("name")
 	target := "/admin/lists"
+	var summary string
+	var inverse *changeUndo
 	switch action {
+	case "dismiss":
+		d.peers.dismiss(r.PostForm.Get("token"))
+		target = "/admin/requests"
 	case "preview", "refresh":
-		d.updateList(w, r, s, expected)
+		d.updateList(w, r, s, id, expected)
 		return
 	case "enable", "enable-profiles", "disable", "rollback":
+		summary, inverse = listChange(action, sourceByName(m, name))
 		err = m.Edit(r.Context(), expected, []string{action, name})
 	case "history":
 		target = "/admin/diagnostics"
+		inverse = &changeUndo{Rows: m.Settings().HistoryRows}
+		summary = "Changed history length to " + r.PostForm.Get("rows") + " rows"
 		err = m.Edit(r.Context(), expected, []string{action, r.PostForm.Get("rows")})
-	case "save-rule", "revoke", "undo-rule":
+	case "undo-rule", "undo-change":
+		d.undoChange(w, r, s, id, expected)
+		return
+	case "save-rule", "revoke":
 		d.editRule(w, r, s, id, expected)
 		return
 	default:
@@ -150,10 +157,13 @@ func (d *dashboard) edit(w http.ResponseWriter, r *http.Request, s session, id s
 		editError(w, err)
 		return
 	}
+	if summary != "" {
+		d.auth.changed(id, expected, summary, inverse)
+	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
-func (d *dashboard) updateList(w http.ResponseWriter, r *http.Request, s session, expected int64) {
+func (d *dashboard) updateList(w http.ResponseWriter, r *http.Request, s session, id string, expected int64) {
 	select {
 	case d.job <- struct{}{}:
 		defer func() { <-d.job }()
@@ -174,9 +184,17 @@ func (d *dashboard) updateList(w http.ResponseWriter, r *http.Request, s session
 		renderPage(w, "admin", adminPage{Settings: policy.Settings{Revision: expected}, Tab: "/lists", CSRF: s.csrf, Preview: &preview})
 		return
 	}
+	prior := sourceByName(m, name)
 	if err := m.ApplyPreview(ctx, expected, name, r.PostForm.Get("checksum")); err != nil {
 		editError(w, err)
 		return
+	}
+	if prior.Checksum != r.PostForm.Get("checksum") {
+		var inverse *changeUndo
+		if prior.Active != 0 {
+			inverse = &changeUndo{List: name}
+		}
+		d.auth.changed(id, expected, "Refreshed list · "+name, inverse)
 	}
 	http.Redirect(w, r, "/admin/lists", http.StatusSeeOther)
 }
@@ -194,9 +212,43 @@ func editError(w http.ResponseWriter, err error) {
 }
 
 func (d *dashboard) diagnostics(v *adminPage) {
+	v.Health = d.proxy.runtimeReport(d.db).Findings
 	v.Resolvers = d.proxy.Config.resolverStatus()
 	v.Sources = d.proxy.manager.Load().Sources()
 	v.Database = d.db.Metrics()
 	v.Stats = d.proxy.reporting.metrics()
 	v.ObservationMode = d.proxy.Config.Statistics.UpstreamObservations
+}
+
+func sourceByName(m *policy.Manager, name string) policy.Source {
+	for _, src := range m.Sources() {
+		if src.Name == name {
+			return src
+		}
+	}
+	return policy.Source{}
+}
+
+func (d *dashboard) gatewayOverview(ctx context.Context, v *adminPage) error {
+	v.Clients, v.Pending = d.peers.counts()
+	now := d.proxy.now()
+	v.Stats, v.Activity = d.proxy.reporting.overview(now)
+	v.CacheHits = v.Stats.cacheHits
+	if v.Stats.Admitted > 0 {
+		v.CacheRate = 100 * float64(v.CacheHits) / float64(v.Stats.Admitted)
+	}
+	v.Health = d.proxy.runtimeReport(d.db).Findings
+	v.Database = d.db.Metrics()
+	v.Sources = d.proxy.manager.Load().Sources()
+	if !d.proxy.Config.Statistics.Hourly {
+		return nil
+	}
+	rows, err := d.db.WeeklyActivity(ctx, now)
+	if err != nil {
+		return err
+	}
+	week := weeklyChart(now, rows)
+	v.Week = &week
+	v.Hours, err = d.db.RecentHours(ctx, now, v.HistoryRows)
+	return err
 }

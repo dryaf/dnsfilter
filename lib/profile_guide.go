@@ -195,6 +195,8 @@ func (v *profilePage) addRule(p *policy.Profile, form url.Values, now time.Time)
 			field = "scope"
 		case r.Action != "allow" && r.Action != "deny":
 			field = "decision"
+		case v.NewRule.Started():
+			field = "schedule"
 		default:
 			field = "ttl"
 		}

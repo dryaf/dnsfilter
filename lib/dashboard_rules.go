@@ -13,11 +13,12 @@ import (
 
 // One undo per authenticated session. Never trust a client-supplied prior rule.
 type ruleUndo struct {
-	Revision      int64
 	Change, Prior policy.Rule
 }
 
 type rulePage struct {
+	currentTime int64
+	scheduleForm
 	Undo                             *ruleUndo
 	CheckProblem, RuleProblem        string
 	RuleDomain, Decision, Scope, TTL string
@@ -25,10 +26,11 @@ type rulePage struct {
 }
 
 func (d *dashboard) rules(w http.ResponseWriter, r *http.Request, s session, v adminPage) {
+	v.currentTime = d.proxy.now().Unix()
 	v.Rules = d.proxy.manager.Load().Rules()
 	v.TTL = "15m"
 	if s.undo != nil && s.undo.Revision == v.Revision {
-		v.Undo = s.undo
+		v.Undo = s.undo.Rule
 	}
 	if r.Method == http.MethodPost {
 		name, err := policy.Canonical(strings.TrimSpace(r.PostForm.Get("domain")))
@@ -38,7 +40,13 @@ func (d *dashboard) rules(w http.ResponseWriter, r *http.Request, s session, v a
 			return
 		}
 		v.Domain, v.RuleDomain = name, name
-		plan := d.proxy.plan(name, netip.Addr{})
+		now, err := v.simulationTime(r.PostForm, d.proxy.now())
+		if err != nil {
+			v.CheckProblem = err.Error()
+			renderStatus(w, "admin", v, http.StatusUnprocessableEntity)
+			return
+		}
+		plan := d.proxy.Config.planAt(d.proxy.manager.Load().Snapshot(), name, netip.Addr{}, now)
 		v.Match, v.Whitelisted = plan.decision, plan.whitelist
 	}
 	renderPage(w, "admin", v)
@@ -46,8 +54,9 @@ func (d *dashboard) rules(w http.ResponseWriter, r *http.Request, s session, v a
 
 func ruleDraft(form url.Values) rulePage {
 	return rulePage{
-		RuleDomain: strings.TrimSpace(form.Get("domain")),
-		Decision:   form.Get("decision"), Scope: form.Get("scope"),
+		scheduleForm: readSchedule(form),
+		RuleDomain:   strings.TrimSpace(form.Get("domain")),
+		Decision:     form.Get("decision"), Scope: form.Get("scope"),
 		TTL: strings.TrimSpace(form.Get("ttl")), Permanent: form.Get("permanent") == "yes",
 	}
 }
@@ -75,7 +84,8 @@ func (v rulePage) change(revoke bool, now time.Time) (policy.Rule, string) {
 		}
 		r.Expires = now.Add(ttl).Unix()
 	}
-	return r, ""
+	problem := v.apply(&r, now)
+	return r, problem
 }
 
 func (d *dashboard) editRule(w http.ResponseWriter, r *http.Request, s session, id string, expected int64) {
@@ -83,28 +93,17 @@ func (d *dashboard) editRule(w http.ResponseWriter, r *http.Request, s session, 
 	action := r.PostForm.Get("action")
 	v := adminPage{Tab: "/rules", CSRF: s.csrf, rulePage: ruleDraft(r.PostForm)}
 	now := d.proxy.now()
-	var change policy.Rule
-	if action == "undo-rule" {
-		if s.undo == nil || s.undo.Revision != expected {
-			editError(w, policy.ErrConflict)
-			return
-		}
-		change = s.undo.Prior
-		if change.Expires != 0 && change.Expires <= now.Unix() {
-			change.Action = "revoke"
-		}
-	} else {
-		change, v.RuleProblem = v.change(action == "revoke", now)
-	}
+	change, problem := v.change(action == "revoke", now)
+	v.RuleProblem = problem
 	status := http.StatusUnprocessableEntity
 	if v.RuleProblem == "" {
 		prior, err := m.ChangeRule(r.Context(), expected, change)
 		if err == nil {
-			var undo *ruleUndo
-			if action != "undo-rule" {
-				undo = &ruleUndo{Revision: expected + 1, Change: change, Prior: prior}
+			summary := "Global rule · " + change.Action + " · " + change.Domain + " · " + change.Scope
+			if change.Schedule != "" {
+				summary += " · " + change.Schedule + " UTC"
 			}
-			d.auth.setUndo(id, undo)
+			d.auth.changed(id, expected, summary, &changeUndo{Rule: &ruleUndo{Change: change, Prior: prior}})
 			http.Redirect(w, r, "/admin/rules", http.StatusSeeOther)
 			return
 		}
@@ -118,15 +117,7 @@ func (d *dashboard) editRule(w http.ResponseWriter, r *http.Request, s session, 
 	if action != "save-rule" {
 		v.rulePage = rulePage{TTL: "15m", RuleProblem: v.RuleProblem}
 	}
+	v.currentTime = now.Unix()
 	v.Settings, v.Rules = m.Settings(), m.Rules()
 	renderStatus(w, "admin", v, status)
-}
-
-func (a *adminAuth) setUndo(id string, undo *ruleUndo) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if s, ok := a.sessions[id]; ok && s.authenticated {
-		s.undo = undo
-		a.sessions[id] = s
-	}
 }

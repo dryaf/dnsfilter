@@ -2,6 +2,7 @@ package lib
 
 import (
 	"container/list"
+	"crypto/rand"
 	"maps"
 	"net"
 	"net/netip"
@@ -20,6 +21,9 @@ type blockedEvent struct {
 	EDE            uint16
 	Cause          blockCause
 	Alias          bool
+	Scheduled      bool
+	Token          string
+	Requested      bool
 }
 
 // Keep only lookup-time evidence. A subsequent policy edit must never
@@ -66,6 +70,7 @@ func (e blockedEvent) Explanation() string {
 
 type peerSnapshot struct {
 	Started                    time.Time
+	activity                   activityRing
 	Total, Confirmed, Inferred uint64
 	Filters                    map[string]uint64
 	Events                     []blockedEvent
@@ -85,11 +90,12 @@ type peerEntry struct {
 }
 
 type peerStore struct {
-	cfg     *Config
-	now     func() time.Time
-	mu      sync.Mutex
-	entries map[netip.Addr]*list.Element
-	lru     list.List
+	cfg      *Config
+	now      func() time.Time
+	mu       sync.Mutex
+	entries  map[netip.Addr]*list.Element
+	lru      list.List
+	requests map[string]string
 }
 
 func newPeerStore(cfg *Config, now func() time.Time) *peerStore {
@@ -97,7 +103,11 @@ func newPeerStore(cfg *Config, now func() time.Time) *peerStore {
 }
 
 func (s *peerStore) remove(e *list.Element) {
-	delete(s.entries, s.lru.Remove(e).(*peerEntry).ip)
+	entry := s.lru.Remove(e).(*peerEntry)
+	for _, event := range entry.Events {
+		delete(s.requests, event.Token)
+	}
+	delete(s.entries, entry.ip)
 }
 
 func (s *peerStore) lookup(ip netip.Addr, now time.Time) *peerEntry {
@@ -112,6 +122,7 @@ func (s *peerStore) lookup(ip netip.Addr, now time.Time) *peerEntry {
 		return nil
 	}
 	for len(entry.Events) > 0 && now.Sub(entry.Events[0].At) >= d.HistoryTTL {
+		delete(s.requests, entry.Events[0].Token)
 		entry.Events[0] = blockedEvent{}
 		entry.Events = entry.Events[1:]
 	}
@@ -148,6 +159,7 @@ func (s *peerStore) record(ip netip.Addr, name string, d decision) {
 	}
 	entry.last = now
 	entry.Total++
+	entry.activity.record(now, d.outcome)
 	switch d.outcome {
 	case confirmed:
 		entry.Confirmed++
@@ -167,9 +179,10 @@ func (s *peerStore) record(ip netip.Addr, name string, d decision) {
 		labels = append(labels, storage.DisplaySource(source))
 	}
 	if len(entry.Events) >= s.cfg.Dashboard.HistorySize {
+		delete(s.requests, entry.Events[0].Token)
 		entry.Events = slices.Delete(entry.Events, 0, 1)
 	}
-	entry.Events = append(entry.Events, blockedEvent{At: now, Domain: strings.TrimSuffix(name, "."), Reason: strings.Join(labels, ", "), Inferred: d.outcome == inferred, EDE: d.ede, Cause: causeOf(d), Alias: d.alias})
+	entry.Events = append(entry.Events, blockedEvent{At: now, Domain: strings.TrimSuffix(name, "."), Reason: strings.Join(labels, ", "), Inferred: d.outcome == inferred, EDE: d.ede, Cause: causeOf(d), Alias: d.alias, Scheduled: d.scheduled})
 }
 
 func (s *peerStore) snapshot(ip netip.Addr) peerSnapshot {
@@ -178,6 +191,13 @@ func (s *peerStore) snapshot(ip netip.Addr) peerSnapshot {
 	entry := s.lookup(ip, s.now())
 	if entry == nil {
 		return peerSnapshot{}
+	}
+	if s.cfg.Dashboard.Admin.Enabled {
+		for i := range entry.Events {
+			if entry.Events[i].Token == "" {
+				entry.Events[i].Token = rand.Text()
+			}
+		}
 	}
 	view := entry.peerSnapshot
 	view.Filters = maps.Clone(view.Filters)
@@ -189,9 +209,20 @@ func (s *peerStore) snapshot(ip netip.Addr) peerSnapshot {
 func (s *peerStore) prune() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneLocked()
+	return len(s.entries)
+}
+
+func (s *peerStore) pruneLocked() {
 	now := s.now()
 	for ip := range s.entries {
 		s.lookup(ip, now)
 	}
-	return len(s.entries)
+}
+
+func (s *peerStore) counts() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked()
+	return len(s.entries), len(s.requests)
 }

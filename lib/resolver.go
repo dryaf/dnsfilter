@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -41,20 +40,19 @@ func (c *realDNSClient) ExchangeContext(ctx context.Context, m *dns.Msg, a strin
 	return r, rtt, err
 }
 
-// Resolver Definitions
-
+// Resolver describes a named upstream and its configured DNS transport.
 type Resolver struct {
-	lastExchange    *atomic.Int64
-	previousFailure *atomic.Int64
-	dnsClient       dnsExchanger `yaml:"-"`
-	httpsClient     *http.Client `yaml:"-"`
-	Name            string       `yaml:"name"`
-	Addr            string       `yaml:"addr"`
-	URL             string       `yaml:"url"`
-	Protocol        string       `yaml:"protocol"`
-	TLSServerName   string       `yaml:"tls_server_name"`
+	health        *resolverHealth
+	dnsClient     dnsExchanger `yaml:"-"`
+	httpsClient   *http.Client `yaml:"-"`
+	Name          string       `yaml:"name"`
+	Addr          string       `yaml:"addr"`
+	URL           string       `yaml:"url"`
+	Protocol      string       `yaml:"protocol"`
+	TLSServerName string       `yaml:"tls_server_name"`
 }
 
+// LoadAndValidate selects the transport and prepares its client.
 func (resolver *Resolver) LoadAndValidate(isTest bool) error {
 	if resolver == nil {
 		return errors.New("resolver must not be null")
@@ -84,66 +82,72 @@ func (resolver *Resolver) LoadAndValidate(isTest bool) error {
 		return fmt.Errorf("unsupported resolver protocol %q (use udp, tcp, tls or https)", protocol)
 	}
 	resolver.Protocol = protocol
-	resolver.lastExchange = new(atomic.Int64)
-	resolver.previousFailure = new(atomic.Int64)
+	resolver.health = new(resolverHealth)
 
 	if resolver.URL != "" {
-		parsed, err := url.ParseRequestURI(resolver.URL)
-		if err != nil {
-			return errors.New("invalid URL: expected an absolute HTTPS endpoint")
+		return resolver.setupHTTPS(isTest)
+	}
+	if resolver.dnsClient == nil {
+		network := protocol
+		if protocol == "tls" {
+			network = "tcp-tls"
 		}
-		if parsed.Hostname() == "" || (parsed.Scheme != "https" && !(isTest && parsed.Scheme == "http")) {
-			return errors.New("DoH URL must be an absolute HTTPS URL")
-		}
-
-		// LOOP PREVENTION & SECURITY:
-		// We explicitly define the DialContext. This forces the HTTP client to connect
-		// directly to the IP address specified in resolver.Addr (e.g., 1.1.1.1:443),
-		// ignoring system DNS. This allows the server to use 127.0.0.1 (itself)
-		// as the system resolver without creating an infinite loop.
-		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-		transport := &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				// addr here would normally be "dns.adguard-dns.com:443" derived from URL.
-				// We overwrite it with resolver.Addr (e.g., "94.140.15.15:853").
-				return dialer.DialContext(ctx, network, resolver.Addr)
-			},
-			TLSClientConfig: &tls.Config{
-				// Ensure we verify the certificate against the Hostname in the URL, NOT the IP.
-				ServerName: resolver.TLSServerName,
-			},
-			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        10,
-			IdleConnTimeout:     30 * time.Second,
-			TLSHandshakeTimeout: 5 * time.Second,
-		}
-
-		resolver.httpsClient = &http.Client{
+		client := &dns.Client{
+			Net:       network,
 			Timeout:   5 * time.Second,
-			Transport: transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if req.URL.Scheme != "https" && !(isTest && req.URL.Scheme == "http") {
-					return errors.New("DoH redirect must use HTTPS")
-				}
-				if len(via) >= 10 {
-					return errors.New("too many DoH redirects")
-				}
-				return nil
-			},
+			TLSConfig: &tls.Config{ServerName: resolver.TLSServerName},
 		}
-	} else {
-		if resolver.dnsClient == nil {
-			network := protocol
-			if protocol == "tls" {
-				network = "tcp-tls"
+		resolver.dnsClient = &realDNSClient{client: client}
+	}
+	return nil
+}
+
+func (resolver *Resolver) setupHTTPS(isTest bool) error {
+	validScheme := func(scheme string) bool {
+		return scheme == "https" || isTest && scheme == "http"
+	}
+	parsed, err := url.ParseRequestURI(resolver.URL)
+	if err != nil {
+		return errors.New("invalid URL: expected an absolute HTTPS endpoint")
+	}
+	if parsed.Hostname() == "" || !validScheme(parsed.Scheme) {
+		return errors.New("DoH URL must be an absolute HTTPS URL")
+	}
+
+	// LOOP PREVENTION & SECURITY:
+	// We explicitly define the DialContext. This forces the HTTP client to connect
+	// directly to the IP address specified in resolver.Addr (e.g., 1.1.1.1:443),
+	// ignoring system DNS. This allows the server to use 127.0.0.1 (itself)
+	// as the system resolver without creating an infinite loop.
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// addr here would normally be "dns.adguard-dns.com:443" derived from URL.
+			// We overwrite it with resolver.Addr (e.g., "94.140.15.15:853").
+			return dialer.DialContext(ctx, network, resolver.Addr)
+		},
+		TLSClientConfig: &tls.Config{
+			// Ensure we verify the certificate against the Hostname in the URL, NOT the IP.
+			ServerName: resolver.TLSServerName,
+		},
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        10,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
+
+	resolver.httpsClient = &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if !validScheme(req.URL.Scheme) {
+				return errors.New("DoH redirect must use HTTPS")
 			}
-			client := &dns.Client{
-				Net:       network,
-				Timeout:   5 * time.Second,
-				TLSConfig: &tls.Config{ServerName: resolver.TLSServerName},
+			if len(via) >= 10 {
+				return errors.New("too many DoH redirects")
 			}
-			resolver.dnsClient = &realDNSClient{client: client}
-		}
+			return nil
+		},
 	}
 	return nil
 }
@@ -194,18 +198,6 @@ func sameQuestion(a, b dns.Question) bool {
 
 func (resolver *Resolver) resolve(ctx context.Context, m *dns.Msg, logger *slog.Logger) (*dns.Msg, bool, error) {
 	resp, err := resolver.exchangeWithCookies(ctx, m, logger)
-	if resolver.lastExchange != nil {
-		at := time.Now().Unix()
-		// A negative answer is useful evidence. SERVFAIL is an upstream
-		// failure even when transport and message validation succeeded.
-		if err != nil || resp == nil || resp.Rcode == dns.RcodeServerFailure {
-			at = -at
-		}
-		previous := resolver.lastExchange.Swap(at)
-		if resolver.previousFailure != nil {
-			resolver.previousFailure.Store(-previous)
-		}
-	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -234,7 +226,7 @@ func (resolver *Resolver) makeHTTPSRequest(ctx context.Context, reqMsg *dns.Msg,
 	if err != nil {
 		return nil, fmt.Errorf("http post failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("http status %d", resp.StatusCode)

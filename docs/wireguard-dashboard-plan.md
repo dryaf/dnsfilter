@@ -1,6 +1,6 @@
 # dnsfilter roadmap for WireGuard gateways
 
-**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 through v0.6.0 are tagged locally. v0.7.0 setup and v0.8.0 everyday usability are implemented in this checkout. v0.9.0 is implemented in this checkout. See the [installation and recovery guide](operations.md) for supported paths and checks.
+**Status** — v0.1.1 includes the DNS and rollback fixes described below. v0.2.0 is released. v0.3.0 through v0.6.0 are tagged locally. v0.7.0 setup and v0.8.0 everyday usability are implemented in this checkout. v0.9.0 operations, [v0.10.0 performance improvements](performance.md), [v0.12.0 dashboard improvements](dashboard.md) and [v0.13.0 filtering enhancements](local-filtering.md) are implemented in this checkout. The [v1.0.0 compatibility and distribution tooling](releases.md) is available for local verification. See the [installation and recovery guide](operations.md) for supported paths and checks.
 
 The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer in the configured VPN range gets DNS filtering and a private page automatically. An administrator can identify the rule responsible for a block, correct a false positive, update lists and check service health. Existing installations can keep using upstream filtering without a database or web listener.
 
@@ -17,6 +17,10 @@ The target is one Go service on a WireGuard gateway at `10.99.0.1`. A new peer i
 | v0.7.0 | Guided WireGuard setup and gateway preflight | A preview leaves live services untouched and invalid upgrades fail before activation |
 | v0.8.0 | Guided profile editor, network assignment controls and block explanations | An admin can assign and test a policy without YAML and a peer can understand a block privately |
 | v0.9.0 | Simplified installation, guided setup, health warnings and recovery tools | An operator can install, diagnose a failed upgrade and recover from SSH with the web UI unavailable |
+| v0.10.0 | DNS performance, benchmarks and resilience | Bursts share safe lookups, resolver outages preserve filtering and a million-entry list can be replaced during reads |
+| v0.12.0 | Dashboard and user experience | Peers can search blocks and request review privately. Administrators can compare activity and resolvers, test policy and undo a recent change on desktop or mobile. |
+| v0.13.0 | Filtering enhancements | Scheduled global and profile rules respect cache boundaries. Hosts and domain-only Adblock feeds import atomically. CNAME, HTTPS and SVCB aliases follow local policy. |
+| v1.0.0 | Stability, compatibility and distribution | Linux amd64 and arm64 archives reproduce exactly. Supported database upgrades, native service checks and staged rollback pass. |
 
 Use each release as a deployable increment. The first useful local filtering release is v0.3.0. Ship it with upstream behavior as the default. Make switching this gateway to local filtering an explicit operator decision after measuring coverage.
 
@@ -35,7 +39,7 @@ Keep [the public resolver API](../lib/dnsfilter.go) compatible. Introduce a priv
 ## v0.1.1 — Release the reviewed fixes
 
 - [Resolver](../lib/resolver.go) and [cookies](../lib/cookies.go) validate the response flag, opcode, ID and complete question before accepting a reply or cookie challenge. Preserve the DoH zero-ID exception and original question casing.
-- [Response writer](../lib/dnsfilter.go) strips upstream padding, enforces UDP limits and compresses TCP answers. An oversized UDP response can fall back to a minimal truncated reply. A TCP response that still cannot fit returns SERVFAIL.
+- [Response writer](../lib/handler.go) strips upstream padding, enforces UDP limits and compresses TCP answers. An oversized UDP response can fall back to a minimal truncated reply. A TCP response that still cannot fit returns SERVFAIL.
 - [Rollback](../tasks/rollback.yml) reports an incomplete recovery when stopping or restoring the service fails. Verify the service state and preserve the recovery directory.
 
 **Release check** — Run the regression suites listed below from a clean release candidate. Record baseline latency, allocations, resident memory and upstream calls for cached, uncached and blocked queries. Keep this release free of schema and configuration changes.
@@ -48,7 +52,7 @@ See the [storage and recovery guide](../README.md#optional-sqlite-storage) for t
 
 ### Design requirements
 
-1. Add typed configuration sections to [Config](../lib/dnsfilter.go). Its inline resolver map would otherwise consume new top-level keys. Test old configurations, unknown fields in new sections, duplicate keys, invalid combinations and missing required resolvers. Keep [`-checkConfig`](../service/service.go) side-effect free. It must work before the state directory exists.
+1. Add typed configuration sections to [Config](../lib/config.go). Its inline resolver map would otherwise consume new top-level keys. Test old configurations, unknown fields in new sections, duplicate keys, invalid combinations and missing required resolvers. Keep [`-checkConfig`](../service/commands.go) side-effect free. It must work before the state directory exists.
 2. Add a small internal storage package with versioned, embedded SQL migrations and a temporary-database test harness. Pin [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) and test `CGO_ENABLED=0` builds for Linux amd64 and arm64. Verify the linked SQLite version includes the [WAL-reset fix](https://sqlite.org/wal.html#walreset).
 3. Open the database once under `RunContext` when enabled. Use [WAL on local storage](https://sqlite.org/wal.html), foreign keys on every connection, a bounded busy timeout, one serialized writer and short read transactions. Track file size, WAL growth, free space and write failures. Never share a live database between gateway instances.
 4. Supervise maintenance, updater and statistics workers with the service context. Move the existing [cache cleanup loop](../lib/cache.go) under cancellable ownership as well. On shutdown, stop accepting work, cancel downloads, finish or roll back transactions, drain pending counts within a deadline and close the database. Stay within the current six-second service stop budget or adjust and test all supervisor timeouts together.
@@ -91,7 +95,7 @@ See the [operator guide](local-filtering.md) for supported settings, commands, l
 | `hybrid` | Block locally | Primary and ads resolver in parallel | SQLite, active lists and ads resolver |
 | `local` | Block locally | Primary resolver only | SQLite and active lists |
 
-Keep `filter_ads` as the switch for the ad-filtering strategy. With it disabled, skip public ad lists and the ads resolver. Preserve current primary selection through `filter_porn` and `filter_malware`. The current [resolver validation](../lib/dnsfilter.go) must stop requiring `resolver_anti_ads` in local mode. Validate the unfiltered resolver whenever an exception can use it.
+Keep `filter_ads` as the switch for the ad-filtering strategy. With it disabled, skip public ad lists and the ads resolver. Preserve current primary selection through `filter_porn` and `filter_malware`. The current [resolver validation](../lib/config.go) must stop requiring `resolver_anti_ads` in local mode. Validate the unfiltered resolver whenever an exception can use it.
 
 Use this precedence for the initial global policy.
 
@@ -398,11 +402,7 @@ dashboard:
 Run these checks at every release, with local fixtures for DNS and list downloads.
 
 ```sh
-go test -race -count=1 ./...
-go vet ./...
-make test-deploy
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/dnsfilter-amd64 ./service
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/dnsfilter-arm64 ./service
+make release-check
 ```
 
 1. **Establish the baseline.** Save v0.1.1 benchmarks and the current config. Measure p50 and p99 latency, resident memory, allocations, upstream calls and failures with the same test queries at each release. Exercise a list refresh and a stalled writer under load.

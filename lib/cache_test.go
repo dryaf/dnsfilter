@@ -227,7 +227,9 @@ func TestDNSCachePreservesRecordLifetimes(t *testing.T) {
 
 func TestCacheCleanupStopsWithContext(t *testing.T) {
 	cache := NewDNSCache(10, 1)
-	cache.items["expired"] = CacheEntry{Expires: time.Now().Add(-time.Hour)}
+	msg, _ := handlerPass(new(dns.Msg).SetQuestion("expired.test.", dns.TypeA))
+	cache.Set("expired", msg)
+	cache.items["expired"].Expires = time.Now().Add(-time.Hour)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
@@ -250,5 +252,37 @@ func TestCacheCleanupStopsWithContext(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("cleanup failed to stop")
+	}
+}
+
+func TestCacheLeastRecentlyUsed(t *testing.T) {
+	c := NewDNSCache(2, 1)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	put := func(key string, ttl uint32) {
+		m, _ := handlerPass(new(dns.Msg).SetQuestion(key+".test.", dns.TypeA))
+		m.Answer[0].Header().Ttl = ttl
+		c.Set(key, m)
+	}
+	put("a", 60)
+	put("b", 60)
+	c.Get("a")
+	put("c", 60)
+	if c.Get("b") != nil || c.Get("a") == nil || c.Get("c") == nil {
+		t.Fatal("hot entry was evicted")
+	}
+	put("a", 1)
+	if c.Get("c") == nil || c.recency.Len() != 2 {
+		t.Fatal("replacing an existing entry evicted another key")
+	}
+	now = now.Add(time.Second)
+	if c.Get("a") != nil || c.recency.Len() != 1 {
+		t.Fatal("expired entry still in the LRU")
+	}
+	put("d", 1)
+	now = now.Add(time.Second)
+	c.prune()
+	if c.recency.Len() != 1 || len(c.items) != 1 || c.Get("c") == nil {
+		t.Fatal("pruning did not update both indexes")
 	}
 }

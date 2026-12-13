@@ -95,3 +95,31 @@ func TestStatisticsAtomicFailure(t *testing.T) {
 	}
 	checkValue(t, s.db, "SELECT count(*) FROM statistics_hourly", "0")
 }
+
+func TestWeeklyActivityRetention(t *testing.T) {
+	s := openStore(t, testPath(t))
+	now := time.Date(2026, 1, 1, 12, 30, 0, 0, time.UTC)
+	var events []Event
+	for _, hours := range []int{-157, -156, -2, -1, 0, 1} {
+		events = append(events, Event{At: now.Add(time.Duration(hours) * time.Hour).Unix(), Source: "ads", Outcome: "confirmed"})
+	}
+	if err := s.Flush(t.Context(), events, now); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.WeeklyActivity(t.Context(), now)
+	if err != nil || len(rows) != 2 {
+		t.Fatal(rows, err)
+	}
+	var total int64
+	for _, row := range rows {
+		total += row.Count
+	}
+	if total != 4 {
+		t.Error("included future or old values", rows)
+	}
+	s.retention.Statistics = 2 * time.Hour
+	rows, err = s.WeeklyActivity(t.Context(), now)
+	if err != nil || len(rows) != 1 || rows[0].Count != 2 {
+		t.Fatal(rows, err)
+	}
+}

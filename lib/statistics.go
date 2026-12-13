@@ -22,7 +22,6 @@ func (c StatisticsConfig) enabled() bool { return c.Hourly || c.UpstreamObservat
 // DecisionMetrics counts final results of admitted client questions only.
 type DecisionMetrics struct {
 	// Dashboard hit rate uses the same admitted sample as its denominator.
-	// The legacy cache_hits metric includes readiness traffic.
 	cacheHits   uint64
 	Admitted    uint64  `json:"admitted_requests_total"`
 	Confirmed   uint64  `json:"confirmed_blocks_total"`
@@ -39,12 +38,17 @@ type accounting struct {
 	lastDrop atomic.Int64
 	mu       sync.Mutex
 	totals   DecisionMetrics
+	activity activityRing
 }
 
 func (a *accounting) metrics() DecisionMetrics {
 	a.mu.Lock()
 	m := a.totals
 	a.mu.Unlock()
+	return m.calculated()
+}
+
+func (m DecisionMetrics) calculated() DecisionMetrics {
 	if m.Admitted != 0 {
 		m.Percentage = 100 * float64(m.Confirmed) / float64(m.Admitted)
 	}
@@ -52,10 +56,13 @@ func (a *accounting) metrics() DecisionMetrics {
 	return m
 }
 
-func (a *accounting) record(outcome string, cached bool) {
+func (a *accounting) record(outcome string, cached bool, at time.Time, chart bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.totals.Admitted++
+	if chart {
+		a.activity.record(at, outcome)
+	}
 	if cached {
 		a.totals.cacheHits++
 	}
@@ -125,7 +132,7 @@ func (c *collector) submit(q dns.Question, result resolution, at time.Time) {
 	if c.config.Hourly {
 		event.Outcome = d.outcome
 	}
-	if c.config.UpstreamObservations && !result.cached && d.outcome == confirmed && d.ede != 0 {
+	if c.config.UpstreamObservations && !result.cached && !result.coalesced && d.outcome == confirmed && d.ede != 0 {
 		event.Epoch = c.store.Epoch()
 		event.Domain = dns.CanonicalName(q.Name)
 		event.QueryType = q.Qtype

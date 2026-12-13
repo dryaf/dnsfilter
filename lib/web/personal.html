@@ -12,18 +12,28 @@
 <div>Confirmed blocks<strong class="teal">{{.Confirmed}}</strong></div>
 <div>Confirmed rate<strong>{{printf "%.1f" .Percentage}}%</strong></div>
 <div>Inferred blocks<strong>{{.Inferred}}</strong></div></div>
-<div class="columns"><section>
-<h2>Recent blocks</h2><p>Up to {{.Size}} events from the last {{duration .TTL}}</p>
+{{template "activity" .Activity}}
+<div class="columns"><section id="recent">
+<h2>Recent blocks</h2>{{with .Problem}}<p class="problem" role="alert">{{.}}</p>{{end}}<p>Up to {{.Size}} events from the last {{duration .TTL}}</p>
+<form class="row search" action="/search#recent" method="post">
+<label>Find a domain<input type="search" name="search" maxlength="253" autocomplete="off" spellcheck="false" placeholder="example.org" value="{{.Search}}"></label>
+<label>Block type<select name="kind"><option value="">All blocks</option><option value="confirmed" {{if eq .Kind "confirmed"}}selected{{end}}>Confirmed</option><option value="inferred" {{if eq .Kind "inferred"}}selected{{end}}>Inferred</option></select></label>
+<button>Search</button>{{if or .Search .Kind}}<a href="/#recent">Clear</a>{{end}}</form>
 {{if .Events}}<div class="scroll"><table class="events"><thead><tr><th>Domain</th><th>Reason</th><th>Time · UTC</th></tr></thead>
 <tbody>{{range .Events}}<tr><td class="mono">{{.Domain}}</td><td>{{.Reason}}<br>
 <span class="tag {{if .Inferred}}warn{{end}}">{{if .Inferred}}Possible block · Inferred{{else}}Confirmed{{end}}</span>
 <details class="why"><summary>{{if .Inferred}}What happened?{{else}}Why was this blocked?{{end}}</summary>
 {{if .Alias}}<p>This request pointed to another domain (a DNS alias). The block applies to that other domain.</p>{{end}}
-<p>{{.Explanation}}</p>
+<p>{{.Explanation}}{{if .Scheduled}} The rule was active on a recurring schedule at the time of this lookup.{{end}}</p>
 {{if .EDE}}<p>{{.Reason}} · EDE {{.EDE}}</p>{{end}}
-<p>Need help? Share the domain and {{stamp .At.Unix}} with your administrator.</p>
-</details></td><td>{{clock .At}}</td></tr>{{end}}</tbody></table></div>
-{{else}}<div class="empty"><b>No recent blocks</b><p>Blocked domains from this address will appear here.</p></div>{{end}}</section>
+{{if .Inferred}}<p>Try the lookup again. Some services return this address by design.</p>{{else if .EDE}}<p>The extended DNS error code comes from the provider. A local exception may still leave primary protection in place.</p>{{end}}
+{{if and .Token (not .Requested)}}<form method="post" action="/request#recent" class="share">
+<input type="hidden" name="token" value="{{.Token}}">
+<p>Send only <b>{{.Domain}}</b> to the administrator for review. The request expires with this event. Your policy stays the same until an administrator changes it.</p>
+<button class="secondary">Request an exception</button></form>
+{{else if not .Token}}<p>Need help? Share the domain and {{stamp .At.Unix}} with your administrator.</p>{{end}}
+</details>{{if .Requested}}<span class="tag neutral" role="status">Request sent</span>{{end}}</td><td>{{clock .At}}</td></tr>{{end}}</tbody></table></div>
+{{else if or .Search .Kind}}<div class="empty"><b>No matching blocks</b><p>Try a shorter domain or <a href="/#recent">clear the filters</a>.</p></div>{{else}}<div class="empty"><b>No recent blocks</b><p>Blocked domains from this address will appear here.</p></div>{{end}}</section>
 <aside><section><h2>Blocks by filter</h2><p>One primary filter per event</p>
 {{range $label,$n:=.Filters}}<div class="filter"><div><b>{{$label}}</b> {{$n}}</div><progress value="{{$n}}" max="{{sum $.Confirmed $.Inferred}}"></progress></div>{{else}}<p class="empty">No blocks counted yet.</p>{{end}}</section>
 <section class="note"><h2>About these numbers</h2><p>DNS includes background traffic from apps. The rate counts confirmed blocks only. An inferred block means a filter returned an unspecified address without an explicit policy code.</p>

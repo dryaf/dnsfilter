@@ -1,5 +1,25 @@
 # Changes
 
+v1.0.0 (2026-12-13)
+- Back up SQLite with the installed binary before upgrading. Startup
+  migrates databases from schemas 1 through 6 to schema 7. Rollback
+  requires the matching snapshot, executable and configuration.
+- Share concurrent DNS lookups safely, improve resolver failure handling
+  and add DNS and million-entry blocklist benchmarks.
+- Improve doctor reports, dashboard activity and block review, resolver
+  comparisons and profile editing.
+- Add weekly rule schedules, hosts and domain-only Adblock imports and
+  filtering for aliases in CNAME, HTTPS and SVCB answers.
+- License DNS Filter under Apache 2.0 and ship LICENSE with each package.
+- Add -version and -version -json with platform, Go, source and schema details.
+- Reject unexpected positional arguments outside -admin before taking action.
+- Preserve existing YAML defaults and monitoring fields.
+- Test migrations from each earlier schema and verify pre-upgrade snapshots.
+- Package static Linux amd64 and arm64 binaries with examples, dependency
+  notices, container build files and SHA-256 checksums.
+- Add a real WireGuard peer upgrade and rollback test with make test-wireguard.
+- Add make release-check and a native packaged service test with local DNS.
+
 18.05.23
 - complete refactor
 03.01.23 

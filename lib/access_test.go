@@ -34,7 +34,7 @@ func TestClientAccessBeforeCacheAndUpstream(t *testing.T) {
 					if tcp {
 						remote = &net.TCPAddr{IP: net.ParseIP(ip), Port: 53000}
 					}
-					allowed := net.ParseIP(ip).IsLoopback() || configured && (ip == "10.99.0.2" || ip == "::ffff:10.99.0.2" || ip == "fd00:99::2")
+					allowed := expectedClientAccess(ip, configured)
 					writer := &mockResponseWriter{remoteAddr: remote}
 					before := filter.stats.snapshot().CacheHits
 					filter.Resolve(writer, query)
@@ -55,4 +55,8 @@ func TestClientAccessBeforeCacheAndUpstream(t *testing.T) {
 			})
 		}
 	}
+}
+
+func expectedClientAccess(ip string, configured bool) bool {
+	return net.ParseIP(ip).IsLoopback() || configured && (ip == "10.99.0.2" || ip == "::ffff:10.99.0.2" || ip == "fd00:99::2")
 }

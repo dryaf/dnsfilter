@@ -108,6 +108,9 @@ func TestRunMain(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestRunMainErrorsAndHelp(t *testing.T) {
 	t.Run("service construction error", func(t *testing.T) {
 		setupTestMain(t)
 		want := errors.New("service construction failed")

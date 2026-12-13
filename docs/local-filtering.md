@@ -1,6 +1,6 @@
 # Local filtering and public lists
 
-v0.3.0 keeps upstream filtering as the default. No lists are bundled or downloaded until you configure one. SQLite schema 2 persists sources, revisions, custom rules and update history. The DNS cache stays in memory. v0.4.0 adds [optional anonymous statistics and upstream evidence](statistics.md). Named observations default to off. [Network profiles](profiles.md) can select a subset of enabled sources. Remove profile references before disabling or deleting a list. A profile-only source refreshes on the same schedule and applies only to profiles that select it explicitly.
+Upstream filtering remains the default. No lists are bundled or downloaded until you configure one. SQLite stores sources, revisions, custom rules and update history. The DNS cache stays in memory. v0.4.0 adds [optional anonymous statistics and upstream evidence](statistics.md). Named observations default to off. [Network profiles](profiles.md) can select a subset of enabled sources. Remove profile references before disabling or deleting a list. A profile-only source refreshes on the same schedule and applies only to profiles that select it explicitly.
 
 ## Choose a mode
 
@@ -16,7 +16,7 @@ The primary resolver still follows the family and malware settings. Keep `resolv
 
 ## Preload before enforcement
 
-First install the new binary and retain the old binary and YAML. For upgrades from v0.2.0 through v0.5.0, [take a backup](../README.md#database-checks-and-recovery). Startup or the first offline operation migrates older databases to [schema 6](profiles.md) with a verified snapshot. Downgrading requires the matching old database.
+Retain the old binary and YAML. For existing installations, [take a backup](../README.md#database-checks-and-recovery) with the matching binary before upgrading. Startup or the first offline operation with v0.13.0 migrates older databases to [schema 7](../internal/storage/migrations/007_filtering.sql) with a verified snapshot. Existing sources keep their formats and existing rules remain continuous. Downgrading requires the matching old database.
 
 Merge these settings into your existing YAML, keeping the resolver definitions, listener and access restrictions. The example opts into one list. For a file-only setup, omit `seed_presets` and set `import_dir` to a directory readable by the service user.
 
@@ -92,8 +92,27 @@ New sources start disabled. Refresh them once, inspect the normalized JSON expor
 
 The export includes the format, revision and canonical names. Use `wildcard` in place of `domains` to cover subdomains. For a remote source replace `file:team.txt` with its public HTTPS URL. Use lowercase source IDs containing letters, digits, hyphens or underscores.
 
-- `domains` matches only the exact domain. `wildcard` accepts bare names and `*.example.org`. Both wildcard forms cover the apex and descendants on DNS label boundaries.
-- Supply one domain per line, including a final newline. Blank lines and lines beginning with `#` are ignored. IDNA lookup conversion, lowercase and removal of a trailing dot canonicalize names. Hosts mappings, browser rules, exceptions, IP addresses, regexes and malformed entries reject the whole revision.
+Choose the input format when registering a source. The gateway rejects a malformed revision in full and keeps the previous active revision. The export contains canonical domains, without address mappings or browser syntax.
+
+| Format | Example input | Match |
+| --- | --- | --- |
+| `domains` | `ads.example.org` | Exact name |
+| `wildcard` | `*.ads.example.org` or `ads.example.org` | Apex and descendants |
+| `hosts` | `0.0.0.0 ads.example.org metrics.example.org` | Each exact name |
+| `adblock` | <code>&#124;&#124;ads.example.org^</code> | Apex and descendants |
+
+```bash
+dnsfilter_admin add trackers hosts file:trackers.hosts
+dnsfilter_admin add games adblock file:games.txt
+dnsfilter_admin refresh trackers
+dnsfilter_admin refresh games
+```
+
+Check each export before enabling the source. Use `enable-profiles` to keep a category such as games limited to profiles that select it.
+
+- End the file with a newline. Blank lines are ignored. IDNA lookup conversion, lowercase and removal of a trailing dot canonicalize names. Duplicates count toward input limits and collapse into one membership per source.
+- The first three formats accept lines starting with `#`. Hosts files also accept inline `#` comments and require `0.0.0.0`, `127.0.0.1`, `::` or `::1` before the names. Remove system mappings such as `localhost` and nonblocking addresses before import. The address never becomes a DNS answer.
+- The Adblock subset accepts only `||domain^` lines, comments starting with `!` and the optional `[Adblock Plus 2.0]` header. Exceptions, modifiers, URL paths, cosmetic rules, regular expressions and other syntax reject the revision. Use an explicit allow rule for an exception.
 - Paths after `file:` must be relative to `import_dir`. Keep that directory dedicated to feeds. In containers mount it read-only when managed on the host. Write to a temporary file and rename it into place after download.
 - HTTPS uses certificate verification and port 443. Redirects, credentials, query strings and fragments are rejected. Keep secrets out of source paths. Download DNS uses the literal `bootstrap_dns` endpoint so the machine can point system DNS at dnsfilter. Choose a reachable resolver independent of this proxy. The updater connects directly to vetted public addresses.
 - Downloads are limited to 60 seconds, 32 MiB after decompression, 4 KiB per line and one million entries per feed. Size memory for both the current and replacement indexes, parsed names and SQLite work during refresh.
@@ -111,9 +130,26 @@ The optional duration uses Go duration syntax, with a minimum of one second. Omi
 
 1. An exact YAML whitelist entry bypasses every filter using `resolver_unfiltered`.
 2. The most specific custom rule wins. An exact rule wins a tie with a suffix rule. `allow` keeps primary malware and family filtering and skips public ad lists and the ads resolver. `deny` blocks immediately.
-3. Public lists apply according to the selected mode. A direct block requires no upstream lookup. DNS answers are also checked for CNAME targets, including on cache hits.
+3. Public lists apply according to the selected mode. A direct block requires no upstream lookup. Fresh and cached DNS answers are also checked for CNAME and priority-zero HTTPS and SVCB alias targets. A root target and nonzero-priority service endpoints are excluded. An allow on the requested name still leaves alias targets subject to their own rules.
 
 Local blocks return NXDOMAIN with an SOA and a configurable negative TTL (whole seconds from 1 to 3600). EDNS clients receive EDE 17 (Filtered). The proxy clears AD and refuses a local rewrite that would invalidate message authentication. Changes switch the DNS cache generation immediately. Temporary rules cap answer lifetimes and stop applying at expiry, independently of cleanup. Clients may retain earlier answers until their own TTLs expire.
+
+### Schedule a rule
+
+Append a weekly UTC window to a global allow or deny command. The first example blocks games on nights starting Sunday through Thursday. The second allows one name during lunch each day for the next seven days.
+
+```bash
+dnsfilter_admin deny games.example.org suffix 'sun,mon,tue,wed,thu@22:00-07:00'
+dnsfilter_admin allow lunch.example.org exact 168h 'daily@12:00-13:00'
+dnsfilter_admin check games.example.org 2030-01-07T23:00
+dnsfilter_admin rules
+```
+
+- Use `daily` or comma-separated `mon,tue,wed,thu,fri,sat,sun` day names. Supply two different times in 24-hour `HH:MM` format. The start is inclusive and the end exclusive. An end earlier than the start falls on the next day. UTC stays fixed across changes in local daylight saving time.
+- Each domain and scope has one rule per policy. Saving the same action replaces its schedule and duration. Omit the schedule for continuous enforcement. To change the action, revoke the existing rule first.
+- The duration remains an absolute limit from creation. Omit it for an indefinite weekly schedule. Outside the window, matching continues with the next applicable rule or list. A global rule takes precedence during its active hours.
+- The gateway caps positive and negative DNS lifetimes at the next relevant schedule or expiry boundary. In `check`, `expires_unix` is the time to reevaluate the current decision. In `rules`, it is the absolute rule expiry. A schedule needs no refresh job.
+- Pass a UTC time in `YYYY-MM-DDTHH:MM` format to `check`, use [Rules or Diagnostics](dashboard.md#enable-optional-administration) to simulate a date and time or [add a schedule to a profile](profiles.md#guided-editor). The simulator uses the current policy with the selected clock time. It cannot reconstruct previous revisions.
 
 ### Review updates and roll back
 

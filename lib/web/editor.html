@@ -53,7 +53,7 @@
     </div>
     {{if .Rules}}<details><summary>View rules ({{len .Rules}})</summary>
     {{range $i,$r := .Rules}}<div class="entry spread"><div><b>{{if eq .Action "allow"}}Allow{{else}}Block{{end}}</b> <span class="mono">{{.Domain}}</span>
-      <p>{{if eq .Scope "suffix"}}Includes subdomains{{else}}This domain only{{end}} · {{if .Expires}}Until {{stamp .Expires}}{{else}}Permanent{{end}}</p></div>
+      <p>{{if eq .Scope "suffix"}}Includes subdomains{{else}}This domain only{{end}} · {{if .Schedule}}{{.Schedule}} UTC · {{end}}{{if .Expires}}Until {{stamp .Expires}}{{else}}Permanent{{end}}</p></div>
       <button class="secondary danger" name="action" value="remove-rule:{{$id}}:{{$i}}">Remove rule</button></div>{{end}}</details>{{end}}
     <details><summary>Manage profile</summary><div class="actions">
       <button class="secondary" name="action" value="copy:{{.ID}}">Duplicate</button>
@@ -154,6 +154,8 @@
   <label>Duration<input id="ttl" name="ttl" value="{{.NewRule.TTL}}" placeholder="15m or 1h"></label>
   {{if eq .Field "ttl"}}<p class="caution">{{.Problem}}</p>{{end}}
   <label class="check"><input type="checkbox" name="permanent" value="yes" {{if .NewRule.Permanent}}checked{{end}}> Permanent (ignore duration)</label>
+  {{template "schedule" .NewRule}}
+  {{if eq .Field "schedule"}}<p class="caution">{{.Problem}}</p>{{end}}
   <p>The timer starts at preview. Review the UTC expiry before applying.</p>
   <div class="actions"><button name="action" value="save-rule">Add and preview</button>{{template "back" .}}</div>
 </section>
@@ -174,7 +176,7 @@
     <a href="/admin/profiles">Discard draft</a>
   </div>
   <details><summary>YAML reference</summary>
-    <p>Primary · inherit, family, malware or unfiltered. Ads · inherit, off, upstream, local or hybrid. Local and hybrid require active lists. Rules use exact or suffix, allow or deny and optional expires_unix.</p>
+    <p>Primary · inherit, family, malware or unfiltered. Ads · inherit, off, upstream, local or hybrid. Local and hybrid require active lists. Rules use exact or suffix, allow or deny and optional expires_unix and schedule fields. Example schedule · mon,wed,fri@18:00-20:00 UTC. Omit the UTC suffix in YAML.</p>
     <p>Available lists · {{if .ActiveLists}}{{join .ActiveLists ", "}}{{else}}None{{end}}</p>
     <pre>profiles:
   - id: family
@@ -219,6 +221,7 @@ assignments:
   <div class="row">
     <label>Source IP<input id="address" name="address" value="{{.ExampleIP}}" required placeholder="10.99.0.70" spellcheck="false"></label>
     <label>Domain (optional)<input id="domain" name="domain" value="{{.Domain}}" placeholder="example.org" spellcheck="false"></label>
+    {{template "test-at" .}}
     <button name="action" value="test" formaction="/admin/profiles#trial" class="secondary">Compare policies</button>
   </div>
   {{if and .Field .Problem}}<p class="caution">{{.Problem}}</p>{{end}}
@@ -231,9 +234,10 @@ assignments:
       {{if $.Domain}}
         {{if .Whitelist}}<p>YAML whitelist · only the unfiltered resolver would be used.</p>
         {{else}}
-          {{if .Match.Custom}}<p><b>{{if eq .Match.Action "allow"}}Allow{{else}}Block{{end}}</b> · {{if .Match.ProfileRule}}Profile{{else}}Global{{end}} {{.Match.Winner.Scope}} rule for {{.Match.Winner.Domain}}{{if .Match.Expires}} · Until {{stamp .Match.Expires}}{{end}}</p>
+          {{if .Match.Custom}}<p><b>{{if eq .Match.Action "allow"}}Allow{{else}}Block{{end}}</b> · {{if .Match.ProfileRule}}Profile{{else}}Global{{end}} {{.Match.Winner.Scope}} rule for {{.Match.Winner.Domain}}</p>
           {{else if .Match.Sources}}<p><b>Block</b> · List {{index .Match.Sources 0}}</p>
           {{else}}<p>No local match.</p>{{end}}
+          {{template "timing" .Match}}
           {{if .Match.Sources}}<p>Matching lists · {{join .Match.Sources ", "}}</p>{{end}}
           <p>{{if eq .Match.Action "deny"}}Blocked locally. No upstream lookup.{{else}}{{if eq .Match.Action "allow"}}Ad filtering skipped. {{end}}A cache miss would check {{.Primary}}{{if .CheckAds}} and the ads resolver{{end}}. Upstream replies and aliases are unknown.{{end}}</p>
         {{end}}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dryaf/dnsfilter/internal/policy"
@@ -58,25 +59,59 @@ func (r *Report) Sort() {
 
 func recent(now, at int64) bool { return at > 0 && at <= now && now-at <= recentWindow }
 
+// Keep the last two outcomes together so concurrent completions cannot
+// pair a new failure with an unrelated older failure.
+type resolverHealth struct {
+	mu     sync.Mutex
+	sample exchangeSample
+	window exchangeWindow
+}
+
+type exchangeSample struct {
+	at              int64
+	failed          bool
+	previousFailure int64
+}
+
+func (h *resolverHealth) record(failed bool, elapsed time.Duration) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	next := exchangeSample{at: time.Now().Unix(), failed: failed}
+	if failed && h.sample.failed {
+		next.previousFailure = h.sample.at
+	}
+	h.sample = next
+	h.window.add(failed, elapsed)
+}
+
+func (h *resolverHealth) snapshot() exchangeSample {
+	if h == nil {
+		return exchangeSample{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sample
+}
+
+func (s exchangeSample) status(now int64) (string, string) {
+	switch {
+	case !recent(now, s.at):
+		return Unknown, "No recent response. Idle resolvers give no evidence of an outage."
+	case !s.failed:
+		return Healthy, "The last exchange succeeded."
+	case s.previousFailure <= s.at && recent(now, s.previousFailure):
+		return Warning, "Repeated failures in five minutes may interrupt filtering."
+	default:
+		return Unknown, "One recent failure. Wait for another exchange before concluding there is an outage."
+	}
+}
+
 func (r *Report) resolvers(now time.Time, cfg *Config) {
 	for _, name := range slices.Sorted(maps.Keys(cfg.Resolvers)) {
-		resolver := cfg.Resolvers[name]
-		var last, prior int64
-		if resolver.lastExchange != nil {
-			last = resolver.lastExchange.Load()
-		}
-		if resolver.previousFailure != nil {
-			prior = resolver.previousFailure.Load()
-		}
-		severity, message := Unknown, "No recent response. Idle resolvers give no evidence of an outage."
-		switch {
-		case recent(now.Unix(), last):
-			severity, message = Healthy, "The last exchange succeeded."
-		case recent(now.Unix(), -last) && prior <= -last && recent(now.Unix(), prior):
-			severity, message = Warning, "Repeated failures in five minutes may interrupt filtering."
-		case recent(now.Unix(), -last):
-			message = "One recent failure. Wait for another exchange before concluding there is an outage."
-		}
+		severity, message := cfg.Resolvers[name].health.snapshot().status(now.Unix())
 		role := strings.TrimPrefix(name, "resolver_")
 		if !slices.Contains([]string{"unfiltered", "anti_ads", "anti_malware", "anti_porn"}, role) {
 			role = "custom"

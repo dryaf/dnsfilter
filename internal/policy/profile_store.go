@@ -39,12 +39,12 @@ func readProfiles(ctx context.Context, tx *sql.Tx) (ProfileSet, error) {
 	if err != nil {
 		return doc, err
 	}
-	err = scanRows(ctx, tx, `SELECT r.profile,d.name,r.scope,r.action,r.expires FROM profile_rules r
+	err = scanRows(ctx, tx, `SELECT r.profile,d.name,r.scope,r.action,r.expires,r.schedule FROM profile_rules r
  LEFT JOIN domains d ON r.domain=d.id WHERE expires=0 OR expires>unixepoch()
  ORDER BY r.profile,d.name,r.scope`, func(row *sql.Rows) error {
 		var id string
 		var r Rule
-		if err := row.Scan(&id, &r.Domain, &r.Scope, &r.Action, &r.Expires); err != nil {
+		if err := row.Scan(&id, &r.Domain, &r.Scope, &r.Action, &r.Expires, &r.Schedule); err != nil {
 			return err
 		}
 		i, ok := positions[id]
@@ -68,20 +68,6 @@ func readProfiles(ctx context.Context, tx *sql.Tx) (ProfileSet, error) {
 	return doc, err
 }
 
-func scanRows(ctx context.Context, tx *sql.Tx, query string, scan func(*sql.Rows) error) error {
-	rows, err := tx.QueryContext(ctx, query)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		if err := scan(rows); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
-}
-
 func replaceProfiles(ctx context.Context, tx *sql.Tx, doc ProfileSet) error {
 	// Explicit default assignments have a NULL foreign key and do not cascade.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM profile_assignments"); err != nil {
@@ -103,7 +89,7 @@ func replaceProfiles(ctx context.Context, tx *sql.Tx, doc ProfileSet) error {
 			if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO domains(name) VALUES(?)", r.Domain); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO profile_rules VALUES(?,(SELECT id FROM domains WHERE name=?),?,?,?)", p.ID, r.Domain, r.Scope, r.Action, r.Expires); err != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO profile_rules(profile,domain,scope,action,expires,schedule) VALUES(?,(SELECT id FROM domains WHERE name=?),?,?,?,?)", p.ID, r.Domain, r.Scope, r.Action, r.Expires, r.Schedule); err != nil {
 				return err
 			}
 		}

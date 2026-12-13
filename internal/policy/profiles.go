@@ -223,6 +223,9 @@ func (sel *Selection) addRule(r *Rule) error {
 	if _, ok := sel.rules[k]; ok {
 		return fmt.Errorf("duplicate %s rule for %s", r.Scope, name)
 	}
+	if err := r.SetSchedule(r.Schedule); err != nil {
+		return fmt.Errorf("invalid schedule for %s: %w", name, err)
+	}
 	r.Domain = name
 	sel.rules[k] = *r
 	return nil

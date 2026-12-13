@@ -70,7 +70,7 @@ resolver_anti_ads:
 `, dnsPort, metricsPort, filepath.Join(tmpDir, "state", "test.db"))
 
 	configFile := filepath.Join(tmpDir, "config.yml")
-	if err := os.WriteFile(configFile, []byte(configContent), 0644); err != nil {
+	if err := os.WriteFile(configFile, []byte(configContent), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -125,46 +125,7 @@ resolver_anti_ads:
 	// None of those handlers should wait for SQLite.
 	holdDatabaseWriter(t, filter.Config.Database.Path)
 
-	// 4. Test DNS Resolution (UDP)
-	c := new(dns.Client)
-	c.Timeout = 2 * time.Second
-	m := new(dns.Msg)
-	m.SetQuestion("good.com.", dns.TypeA)
-	r, _, err := c.Exchange(m, fmt.Sprintf("127.0.0.1:%d", dnsPort))
-	if err != nil {
-		t.Fatalf("DNS Exchange failed: %v", err)
-	}
-	if r == nil || len(r.Answer) == 0 {
-		t.Fatal("Expected answer, got empty")
-	}
-	c.Net = "tcp"
-	if r, _, err := c.Exchange(m, filter.Config.ListenAddr); err != nil || r == nil || len(r.Answer) == 0 {
-		t.Fatalf("TCP resolution failed: response=%v error=%v", r, err)
-	}
-	c.Net = "udp"
-
-	// 5. Test Metrics Endpoint
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", metricsPort))
-	if err != nil {
-		t.Fatalf("Metrics check failed: %v", err)
-	}
-	if resp.StatusCode != 200 {
-		t.Errorf("Expected 200 OK from metrics, got %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-
-	// 6. The mock's panic behavior was installed before starting the service.
-	mPanic := new(dns.Msg)
-	mPanic.SetQuestion("panic.com.", dns.TypeA)
-	panicReply, _, err := c.Exchange(mPanic, filter.Config.ListenAddr)
-	if err != nil || panicReply == nil || panicReply.Rcode != dns.RcodeServerFailure {
-		t.Fatalf("panic did not produce SERVFAIL: response=%v error=%v", panicReply, err)
-	}
-
-	// Check if errors incremented
-	if atomic.LoadUint64(&filter.stats.ErrorsTotal) == 0 {
-		t.Error("Expected ErrorsTotal to increment after panic")
-	}
+	checkRunningFilter(t, filter)
 
 	// 7. Cancellation must stop DNS and HTTP before RunContext returns.
 	cancel()
@@ -181,6 +142,51 @@ resolver_anti_ads:
 	assertListenersClosed(t, filter.Config.ListenAddr, filter.Config.MetricsAddr)
 }
 
+func checkRunningFilter(t *testing.T, filter *DNSFilter) {
+	t.Helper()
+	// 4. Test DNS Resolution (UDP)
+	c := new(dns.Client)
+	c.Timeout = 2 * time.Second
+	m := new(dns.Msg)
+	m.SetQuestion("good.com.", dns.TypeA)
+	r, _, err := c.Exchange(m, filter.Config.ListenAddr)
+	if err != nil {
+		t.Fatalf("DNS Exchange failed: %v", err)
+	}
+	if r == nil || len(r.Answer) == 0 {
+		t.Fatal("Expected answer, got empty")
+	}
+	c.Net = "tcp"
+	if r, _, err := c.Exchange(m, filter.Config.ListenAddr); err != nil || r == nil || len(r.Answer) == 0 {
+		t.Fatalf("TCP resolution failed: response=%v error=%v", r, err)
+	}
+	c.Net = "udp"
+
+	// 5. Test Metrics Endpoint
+	resp, err := http.Get("http://" + filter.Config.MetricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("Metrics check failed: %v", err)
+	}
+	if resp.StatusCode != 200 {
+		t.Errorf("Expected 200 OK from metrics, got %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	// 6. The mock's panic behavior was installed before starting the service.
+	mPanic := new(dns.Msg)
+	mPanic.SetQuestion("panic.com.", dns.TypeA)
+	panicReply, _, err := c.Exchange(mPanic, filter.Config.ListenAddr)
+	if err != nil || panicReply == nil || panicReply.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("panic did not produce SERVFAIL: response=%v error=%v", panicReply, err)
+	}
+
+	// Check if errors incremented
+	if atomic.LoadUint64(&filter.stats.ErrorsTotal) == 0 {
+		t.Error("Expected ErrorsTotal to increment after panic")
+	}
+
+}
+
 func TestNewDNSFilter_ConfigurationErrors(t *testing.T) {
 	// Test 1: No config file
 	_, err := NewDNSFilter("", "")
@@ -191,7 +197,9 @@ func TestNewDNSFilter_ConfigurationErrors(t *testing.T) {
 	// Test 2: Invalid YAML
 	tmpDir := t.TempDir()
 	badConfig := filepath.Join(tmpDir, "bad.yml")
-	os.WriteFile(badConfig, []byte("invalid_yaml: [ unclosed bracket"), 0644)
+	if err := os.WriteFile(badConfig, []byte("invalid_yaml: [ unclosed bracket"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err = NewDNSFilter(badConfig, "")
 	if err == nil {
@@ -214,7 +222,9 @@ resolver_unfiltered:
 `
 	tmpDir := t.TempDir()
 	configFile := filepath.Join(tmpDir, "config.yml")
-	_ = os.WriteFile(configFile, []byte(configContent), 0644)
+	if err := os.WriteFile(configFile, []byte(configContent), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := NewDNSFilter(configFile, ""); err == nil {
 		t.Error("Expected invalid listener to be rejected before starting")
@@ -261,7 +271,7 @@ func waitForHealth(t *testing.T, addr string) {
 	for time.Now().Before(deadline) {
 		resp, err := client.Get("http://" + addr + "/health")
 		if err == nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return
 			}
@@ -277,13 +287,13 @@ func assertListenersClosed(t *testing.T, dnsAddr, metricsAddr string) {
 	if err != nil {
 		t.Fatalf("UDP port still occupied after shutdown: %v", err)
 	}
-	udp.Close()
+	_ = udp.Close()
 	for _, addr := range []string{dnsAddr, metricsAddr} {
 		tcp, err := net.Listen("tcp", addr)
 		if err != nil {
 			t.Fatalf("TCP port %s still occupied after shutdown: %v", addr, err)
 		}
-		tcp.Close()
+		_ = tcp.Close()
 	}
 }
 
@@ -314,7 +324,7 @@ func TestRunContextBindFailuresReleaseListeners(t *testing.T) {
 				}
 				closeOccupied = listener.Close
 			}
-			defer closeOccupied()
+			defer func() { _ = closeOccupied() }()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
@@ -327,7 +337,9 @@ func TestRunContextBindFailuresReleaseListeners(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("bind failure left RunContext blocked")
 			}
-			closeOccupied()
+			if err := closeOccupied(); err != nil {
+				t.Fatal(err)
+			}
 			assertListenersClosed(t, filter.Config.ListenAddr, filter.Config.MetricsAddr)
 		})
 	}
@@ -415,7 +427,7 @@ func checkDatabaseMetrics(t *testing.T, cfg *Config) {
 			break
 		}
 		m := result.Database
-		if m == nil || m.SchemaVersion != 6 || m.FreeBytes == 0 || m.SizeBytes == 0 {
+		if m == nil || m.SchemaVersion != 7 || m.FreeBytes == 0 || m.SizeBytes == 0 {
 			t.Fatalf("unexpected metrics: %+v", m)
 		}
 		if m.LastMaintenance != 0 {

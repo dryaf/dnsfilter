@@ -1,6 +1,6 @@
 # Private WireGuard dashboard
 
-v0.5.0 adds two optional listeners. Both are off by default. A peer can bookmark the personal page and check a failed lookup without installing a certificate on the device. DNS continues to answer blocked queries normally. There is no browser redirection or HTTPS interception.
+dnsfilter has two optional web listeners. Both are off by default. A peer can bookmark the personal page and check a failed lookup without installing a certificate on the device. DNS continues to answer blocked queries normally. There is no browser redirection or HTTPS interception.
 
 ## Start with the personal page
 
@@ -26,17 +26,29 @@ Open [My DNS activity](http://10.99.0.1/) from a connected peer. Use the literal
 - **Limits** above are defaults and upper bounds. Set smaller positive values if desired. Expired events disappear on read and are pruned every minute. Totals outlive events. DNS inactivity, eviction of the least recently active peer at capacity, or restart resets totals. Disabling the dashboard stops collection.
 - **Listeners** require a specific private or loopback IP and a nonzero port. Web listeners never fall back to another address. An occupied port, unavailable address or invalid admin files prevent service startup. Keep health checks and aggregate metrics on loopback.
 
+## Read your activity
+
+**Last 24 hours** covers the current UTC hour and the previous 23 hours. Each bar shows total requests, with confirmed blocks in green. Open **View exact counts** for the numbers, including inferred blocks. The cards above the chart cover the entire period since counting began for this address. Empty hours can include time before startup or after eviction.
+
+Search **Recent blocks** by part of a domain and choose all, confirmed or inferred blocks. The search ignores case and filters only the events still in memory. It leaves totals and charts unchanged. Searches use same-origin POST forms so the text stays out of URLs. No scripts or external chart services are involved.
+
 ## Understand a block
 
-Expand **Why was this blocked?** in **Recent blocks** to see what happened at the time of the request. A gateway rule applies to everyone. A profile rule applies to the selected network policy. A list match identifies a local filtering source. If a DNS alias triggered the block, the page explains that another domain in the response matched a rule or list. It keeps the requested name and omits the alias target.
+Expand **Why was this blocked?** in **Recent blocks** to see what happened at the time of the request. A gateway rule applies to everyone. A profile rule applies to the selected network policy. A list match identifies a local filtering source. If a DNS alias triggered the block, the page explains that another domain in the response matched a rule or list. It keeps the requested name and omits the alias target. This covers CNAME and priority-zero HTTPS and SVCB aliases. Scheduled blocks indicate that a recurring rule was active.
 
 An explicit filtering code confirms that the resolver reported filtering. It does not establish a specific content category. **Possible block · Inferred** means the resolver returned an unspecified address without an explicit code. Ordinary missing names and resolver failures stay out of this history.
 
-If a site seems incorrectly blocked, share the affected domain and UTC time with your administrator. They can simulate the current policy using an address and domain you provide. They cannot browse your personal activity through the admin interface. Later policy edits leave the original explanation intact until the event expires.
+Later policy edits leave the original explanation intact until the event expires. If a site seems incorrectly blocked, you can share the affected domain and UTC time directly with your administrator.
+
+### Request an exception
+
+When administration is enabled, expand the block and select **Request an exception**. The administrator receives the requested domain. Your address, alias target, filter, event time and other history stay out of the inbox. A shared domain can itself reveal sensitive information. The administrator can review it and decide whether to create a rule. Sending a request leaves filtering unchanged.
+
+The gateway accepts a single submission per event using a random token tied to the source address and the unexpired block. Each address can have three pending requests. The inbox exists only in memory. Dismissal, expiry, history rotation, peer eviction or restart removes the request. **Request sent** confirms submission only. If the event has expired, contact the administrator directly.
 
 ## Enable optional administration
 
-1. [Back up existing state](../README.md#database-checks-and-recovery) with the matching binary and retain the old YAML. Startup or an offline command with the new binary upgrades SQLite to schema 6 in v0.6.0, even with both web listeners disabled. A verified pre-upgrade snapshot is kept. To downgrade, restore the compatible snapshot with its matching configuration and binary.
+1. [Back up existing state](../README.md#database-checks-and-recovery) with the matching binary and retain the old YAML. Startup or an offline command with v0.13.0 upgrades SQLite to [schema 7](../internal/storage/migrations/007_filtering.sql), even with both web listeners disabled. A verified pre-upgrade snapshot is kept. To downgrade, restore the compatible snapshot with its matching configuration and binary.
 2. Arrange for a dedicated DNS hostname such as `admin.example.com` to resolve to the private gateway on the VPN. Install a browser-trusted certificate chain and matching private key. You can obtain a certificate externally with [Let's Encrypt DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge). Certificate issuance and renewal stay outside dnsfilter. Restart after replacing credentials or renewing the certificate.
 3. Create a password hash on the gateway with the installed binary. Use a strong unique password of 12 to 1024 bytes. The following Bash example assumes a root shell, the installed service group and a private directory. The hash and key must be readable by the service with mode `0600` for service ownership or `0640` for root and a dedicated service group. Keep secrets outside the repository, database directory and list import directory.
 
@@ -80,13 +92,21 @@ Login uses [Argon2id](https://cheatsheetseries.owasp.org/cheatsheets/Password_St
 
 | Page | What you can do |
 | --- | --- |
-| Overview | Check aggregate decisions, cache hits, active dashboard peer count, policy revision, list freshness, database health and optional hourly counts. |
+| Overview | Check aggregate decisions, cache hits, active dashboard peer count, policy revision, list freshness, database health and a 24-hour chart. With `statistics.hourly` enabled, a second chart shows saved counts for the current UTC day and the preceding six days. Retention and delayed or dropped writes can leave gaps. The history row limit applies only to the raw table. |
 | Lists | Preview a registered source, compare membership counts, approve its SHA-256, enable it for the default policy or for profiles only, disable it and restore its previous revision. Approval fetches the source again. Use the [local CLI](local-filtering.md) to register, export or remove sources. |
 | Rules | Check a domain against global policy. Choose **Allow** or **Block** for all clients. Rules default to this domain only and expire after 15 minutes. Change the duration or explicitly select **Permanent**. Allow skips ad filtering while retaining primary protection. The YAML whitelist bypasses all filtering. |
 | Profiles | Use the [guided editor](profiles.md#guided-editor) for profiles, rules and network assignments. Test a device against saved and proposed policies, then apply the draft atomically. Advanced YAML is available for bulk edits. |
-| Diagnostics | Expand [operational checks](operations.md#health-checks) and review suggested actions. Simulate the effective policy for a source IP and domain. Review the last resolver exchanges, update failures, queue drops and maintenance. Choose 10, 25 or 50 history rows. [Upstream observations](statistics.md) require collection to be enabled and a separate **View retained observations** action because they may reveal sensitive domains. |
+| Diagnostics | Expand [operational checks](operations.md#health-checks) and review suggested actions. Trace a hypothetical lookup from client access through profile selection and configured filters to the local decision or upstream route. Compare resolver performance and review update failures, queue drops and maintenance. Choose 10, 25 or 50 history rows. [Upstream observations](statistics.md) require collection to be enabled and a separate **View retained observations** action because they may reveal sensitive domains. |
+| Requests | Select **Review policy** to check a shared domain and prefill the global rule editor. Choose an action and scope explicitly. Use **Dismiss** when finished. |
+| History | Review the latest dashboard edits across sessions, including rule changes, profile applications, list changes and display preferences. Up to 50 summaries are held in memory until restart. CLI edits and automatic updates can cause revision gaps. |
 
-Domain checks in **Rules** and **Diagnostics** use authenticated POST forms. The values stay out of request URLs and the checks send no upstream queries. **Undo** reverses the most recent global rule change in your current session while the policy revision still matches. It preserves any original expiry.
+**Resolver performance** compares the last 64 completed exchanges per resolver. Median and p95 use nearest ranks on successful replies, including confirmed blocks. Failures count toward the sample size. Canceled exchanges and cache hits contribute no timings. All samples reset on restart. The simulator makes no network requests and cannot predict an upstream decision or a future alias response.
+
+To set a [weekly rule](local-filtering.md#schedule-a-rule), expand **Repeat on a schedule** in Rules or the profile editor. Select the starting weekdays and both UTC times. The default 15-minute duration still limits the whole rule. Choose **Permanent** to keep repeating until revoked. Enter **Test time** in Rules, Diagnostics or a draft comparison to check the current policy at a different UTC time. Leave it empty to use gateway time. The test clock never changes the rule expiry or the live policy.
+
+Domain checks in **Rules** and **Diagnostics** use authenticated POST forms. The values stay out of request URLs and the checks send no upstream queries.
+
+**Undo revision** reverses the latest eligible dashboard change from the session that made it. It requires the current policy revision to match. The server keeps the previous values and checks them again before restoring them. Global rules preserve their original expiration. Expired profile rules can prevent restoration. A list refresh needs a prior revision to restore. Undo creates a new revision and is itself recorded. The dashboard history is temporary and does not replace a database backup.
 
 No admin page enumerates peer addresses or reads peer histories. SQLite stores configured CIDRs, profile policies, the history row preference and an edit revision. A concurrent CLI edit, changed list or web edit can invalidate a form. On HTTP 409 in **Profiles**, compare your draft with the saved configuration and choose **Review again** before applying. Reloading discards the draft.
 

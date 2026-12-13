@@ -13,6 +13,7 @@ import (
 )
 
 type profilePage struct {
+	TestAt string
 	profileGuide
 	Problem                                          string
 	ActiveLists                                      []string
@@ -43,7 +44,11 @@ func (d *dashboard) diagnose(r *http.Request, v *adminPage) error {
 		v.Refused = true
 		return nil
 	}
-	pl := d.proxy.plan(v.Domain, ip)
+	now, err := v.simulationTime(r.PostForm, d.proxy.now())
+	if err != nil {
+		return err
+	}
+	pl := d.proxy.Config.planAt(d.proxy.manager.Load().Snapshot(), v.Domain, ip, now)
 	v.EffectiveID = pl.profile.ID
 	if pl.profile.Prefix.IsValid() {
 		v.Network = pl.profile.Prefix.String()
@@ -58,7 +63,7 @@ func (d *dashboard) diagnose(r *http.Request, v *adminPage) error {
 	return nil
 }
 
-func (d *dashboard) editProfiles(w http.ResponseWriter, r *http.Request, s session) {
+func (d *dashboard) editProfiles(w http.ResponseWriter, r *http.Request, s session, id string) {
 	m := d.proxy.manager.Load()
 	expected, err := strconv.ParseInt(r.PostForm.Get("revision"), 10, 64)
 	if err != nil || expected <= 0 {
@@ -74,7 +79,7 @@ func (d *dashboard) editProfiles(w http.ResponseWriter, r *http.Request, s sessi
 		return
 	}
 	if action == "apply" {
-		d.applyProfiles(w, r, s, expected, raw)
+		d.applyProfiles(w, r, s, id, expected, raw)
 		return
 	}
 	v := adminPage{Tab: "/profiles", CSRF: s.csrf, Settings: policy.Settings{Revision: expected}}
@@ -113,8 +118,9 @@ func (d *dashboard) staleDraft(w http.ResponseWriter, s session, v *adminPage, a
 	d.profileConflict(w, s, v.Revision, v.Document)
 }
 
-func (d *dashboard) applyProfiles(w http.ResponseWriter, r *http.Request, s session, expected int64, raw string) {
+func (d *dashboard) applyProfiles(w http.ResponseWriter, r *http.Request, s session, id string, expected int64, raw string) {
 	m := d.proxy.manager.Load()
+	prior, saveErr := m.Snapshot().Profiles().YAML()
 	err := m.ApplyProfiles(r.Context(), raw, expected, r.PostForm.Get("checksum"))
 	if errors.Is(err, policy.ErrConflict) {
 		d.profileConflict(w, s, expected, raw)
@@ -137,6 +143,11 @@ func (d *dashboard) applyProfiles(w http.ResponseWriter, r *http.Request, s sess
 		renderStatus(w, "admin", v, http.StatusUnprocessableEntity)
 		return
 	}
+	var inverse *changeUndo
+	if saveErr == nil {
+		inverse = &changeUndo{Profiles: prior}
+	}
+	d.auth.changed(id, expected, "Applied profiles and network assignments", inverse)
 	http.Redirect(w, r, "/admin/profiles", http.StatusSeeOther)
 }
 
@@ -253,7 +264,11 @@ func (d *dashboard) showReview(v *adminPage, view policy.ProfileReview, form url
 		}
 		v.Domain = name
 	}
-	now := instant.Unix()
+	now, err := v.simulationTime(form, instant)
+	if err != nil {
+		v.Field, v.Problem = "at", err.Error()
+		return
+	}
 	for _, snap := range []*policy.Snapshot{view.Saved, view.Proposed} {
 		pl := d.proxy.Config.planAt(snap, v.Domain, ip, now)
 		row := trialResult{Selection: pl.profile, Primary: pl.primary, Ads: pl.mode, Whitelist: pl.whitelist, Match: pl.decision, CheckAds: pl.ads}

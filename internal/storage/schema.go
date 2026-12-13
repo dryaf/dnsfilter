@@ -15,7 +15,8 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-const schemaVersion = 6
+// SchemaVersion is the newest database format this build can read and write.
+const SchemaVersion = 7
 
 // inspect rejects unrelated databases and incomplete or newer schemas before
 // changing journal mode or starting a migration.
@@ -31,8 +32,8 @@ func inspect(ctx context.Context, db *sql.DB) (int, error) {
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	if version < 0 || version > schemaVersion {
-		return 0, fmt.Errorf("unsupported database schema %d (maximum %d)", version, schemaVersion)
+	if version < 0 || version > SchemaVersion {
+		return 0, fmt.Errorf("unsupported database schema %d (maximum %d)", version, SchemaVersion)
 	}
 	if version == 0 {
 		var objects int
@@ -121,7 +122,7 @@ func Check(ctx context.Context, path string) (err error) {
 	if err != nil {
 		return err
 	}
-	return checkSpace(path, version < schemaVersion)
+	return checkSpace(path, version < SchemaVersion)
 }
 
 func checkSpace(path string, upgrade bool) error {

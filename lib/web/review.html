@@ -1,0 +1,24 @@
+{{define "requests"}}
+<div class="heading"><div><h1>Exception requests</h1><p>Peers shared these domains for review. Requests disappear when the original block leaves recent history.</p></div><a class="button" href="/admin/requests">Refresh</a></div>
+<section><h2>Awaiting review <span class="count">{{len .Requests}}</span></h2>
+<p>Review the default policy before adding a rule. Global rules affect everyone. An allow rule keeps primary protection and may leave an alias blocked. Dismiss the request when finished.</p>
+{{range $token,$domain:=.Requests}}
+<div class="rule"><b class="mono">{{$domain}}</b><div class="actions">
+<form method="post" action="/admin/rules">{{template "fields" $}}<input type="hidden" name="domain" value="{{$domain}}"><button>Review policy</button></form>
+<form method="post" action="/admin/edit">{{template "fields" $}}<input type="hidden" name="token" value="{{$token}}"><button name="action" value="dismiss" class="secondary">Dismiss</button></form>
+</div></div>
+{{else}}<p class="empty">No pending requests.</p>{{end}}</section>
+{{end}}
+
+{{define "history"}}
+<div class="heading"><div><h1>Configuration history</h1><p>Policy revision {{.Revision}} · Recent dashboard edits since startup</p></div></div>
+<section><h2>Recent changes</h2>
+<p>Showing up to {{.HistoryRows}} edits. CLI changes and automatic updates can cause gaps. You can undo your latest edit in this session until another revision is saved.</p>
+{{range .HistoryEdits}}
+<div class="rule">
+<div><b>{{.Summary}}</b><p>Revision {{.Revision}} · {{stamp .At}}</p></div>
+{{if eq .Revision $.UndoRevision}}
+<form action="/admin/edit" method="post">{{template "fields" $}}<button name="action" value="undo-change" class="secondary">Undo revision {{.Revision}}</button></form>
+{{end}}</div>
+{{else}}<p class="empty">No changes made in the dashboard yet.</p>{{end}}
+</section>{{end}}

@@ -193,7 +193,7 @@ func (d *dashboard) start(g *errgroup.Group, ctx context.Context, web []webListe
 
 func (d *dashboard) handler(admin bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setPageHeaders(w.Header(), admin)
+		setPageHeaders(w.Header())
 		h := w.Header()
 		cfg := d.proxy.Config
 		remote, err := netip.ParseAddrPort(r.RemoteAddr)
@@ -235,34 +235,10 @@ func (c DashboardConfig) validHost(host string, admin bool) bool {
 	return host == c.ListenAddr || host == strings.TrimSuffix(c.ListenAddr, ":80")
 }
 
-func (d *dashboard) personal(w http.ResponseWriter, r *http.Request, ip netip.Addr, canAdmin bool) {
-	cfg := d.proxy.Config.Dashboard
-	switch r.URL.Path {
-	case "/":
-		renderPage(w, "personal", struct {
-			peerSnapshot
-			Admin bool
-			TTL   time.Duration
-			Size  int
-		}{d.peers.snapshot(ip), canAdmin, cfg.HistoryTTL, cfg.HistorySize})
-	case "/admin":
-		if canAdmin {
-			http.Redirect(w, r, cfg.Admin.Origin+"/admin", http.StatusSeeOther)
-			return
-		}
-		http.Error(w, "Forbidden", http.StatusForbidden)
-	default:
-		http.NotFound(w, r)
-	}
-}
-
-func setPageHeaders(h http.Header, admin bool) {
+func setPageHeaders(h http.Header) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	h.Set("Referrer-Policy", "no-referrer")
-	if admin {
-		h.Set("Referrer-Policy", "same-origin")
-	}
+	h.Set("Referrer-Policy", "same-origin")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 }
@@ -282,9 +258,12 @@ func validRoute(w http.ResponseWriter, r *http.Request, admin bool) bool {
 		case "/admin/login", "/admin/logout", "/admin/edit", "/admin/diagnose", "/admin/observations":
 			valid = true
 			method = http.MethodPost
-		case "/admin/lists", "/admin/diagnostics":
+		case "/admin/lists", "/admin/diagnostics", "/admin/requests", "/admin/history":
 			valid = true
 		}
+	} else if path == "/search" || path == "/request" {
+		valid = true
+		method = http.MethodPost
 	} else if path == "/" {
 		valid = true
 	}

@@ -60,7 +60,8 @@ func (m *Manager) ChangeRule(ctx context.Context, expected int64, change Rule) (
 	if err != nil {
 		return Rule{}, err
 	}
-	prior := activeRule(m.Snapshot().rules, key{name, change.Scope == "suffix"}, time.Now().Unix())
+	// Undo must also restore a scheduled rule outside its current window.
+	prior := unexpiredRule(m.Snapshot().rules, key{name, change.Scope == "suffix"}, time.Now().Unix())
 	if prior.Action == "" {
 		prior = Rule{Domain: name, Scope: change.Scope, Action: "revoke"}
 	}
@@ -145,4 +146,22 @@ func (m *Manager) ApplyPreview(ctx context.Context, expected int64, name, checks
 		return ErrConflict
 	}
 	return m.publish(ctx, s, data, true, expected)
+}
+
+// RestoreScope restores both flags atomically, including a disabled list's
+// original profiles-only setting. Normal list and profile checks still apply.
+func (m *Manager) RestoreScope(ctx context.Context, expected int64, name string, enabled, profilesOnly bool) error {
+	if expected <= 0 {
+		return ErrConflict
+	}
+	return m.commit(ctx, expected, all, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, "UPDATE blocklists SET enabled=?,profiles_only=?,generation=generation+1 WHERE name=? AND (active IS NOT NULL OR ?=0)", enabled, profilesOnly, name, enabled)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return ErrConflict
+		}
+		return nil
+	})
 }

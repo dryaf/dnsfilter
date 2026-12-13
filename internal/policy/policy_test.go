@@ -365,3 +365,24 @@ func TestAggregateListMetrics(t *testing.T) {
 		t.Fatalf("active list did not survive update failure: %+v", got)
 	}
 }
+
+func TestOverlappingListAttribution(t *testing.T) {
+	m := testManager(t)
+	for _, id := range []string{"third", "first", "second"} {
+		writeList(t, m, "shared.test\n"+id+".test\n")
+		execute(t, m, "add "+id+" wildcard file:feed")
+		execute(t, m, "refresh "+id)
+		execute(t, m, "enable "+id)
+	}
+	snapshot := m.Snapshot()
+	execute(t, m, "remove second")
+	if got := snapshot.Match("x.shared.test", true, 0).Sources; !slices.Equal(got, []string{"first", "second", "third"}) {
+		t.Fatalf("changed attribution or order: %v", got)
+	}
+	if got := m.Snapshot().Match("shared.test", true, 0).Sources; !slices.Equal(got, []string{"first", "third"}) {
+		t.Fatalf("stale memberships: %v", got)
+	}
+	if got := snapshot.Match("third.test", true, 0).Sources; !slices.Equal(got, []string{"third"}) {
+		t.Fatalf("shared membership mutated: %v", got)
+	}
+}

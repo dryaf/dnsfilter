@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,20 +18,20 @@ import (
 
 func TestOperationalEvidence(t *testing.T) {
 	now := time.Unix(10000, 0)
-	resolver := &Resolver{lastExchange: new(atomic.Int64), previousFailure: new(atomic.Int64)}
-	cfg := &Config{Resolvers: map[string]*Resolver{"resolver_unfiltered": resolver}}
 	for _, tc := range []struct {
-		last, prior int64
-		want        string
+		sample exchangeSample
+		want   string
 	}{
-		{0, 0, Unknown}, {-9999, 0, Unknown}, {-9999, 9998, Warning}, {-9999, 9500, Unknown}, {9999, 9998, Healthy}, {10001, 0, Unknown}, {-9600, 9599, Unknown},
+		{exchangeSample{}, Unknown},
+		{exchangeSample{at: 9999, failed: true}, Unknown},
+		{exchangeSample{at: 9999, failed: true, previousFailure: 9998}, Warning},
+		{exchangeSample{at: 9999, failed: true, previousFailure: 9500}, Unknown},
+		{exchangeSample{at: 9999}, Healthy},
+		{exchangeSample{at: 10001}, Unknown},
+		{exchangeSample{at: 9600, failed: true, previousFailure: 9599}, Unknown},
 	} {
-		resolver.lastExchange.Store(tc.last)
-		resolver.previousFailure.Store(tc.prior)
-		var r Report
-		r.resolvers(now, cfg)
-		if r.Findings[0].Severity != tc.want {
-			t.Errorf("%v got %v", tc, r)
+		if got, _ := tc.sample.status(now.Unix()); got != tc.want {
+			t.Errorf("%v got %s", tc, got)
 		}
 	}
 	for _, tc := range []struct {
@@ -117,22 +116,64 @@ func TestObservationsRequireDeliberateView(t *testing.T) {
 }
 
 func TestResolverFailuresClearOnNegativeAnswer(t *testing.T) {
-	code := dns.RcodeServerFailure
-	resolver := &Resolver{lastExchange: new(atomic.Int64), previousFailure: new(atomic.Int64),
-		dnsClient: &mockDNSClient{Handler: func(m *dns.Msg) (*dns.Msg, error) { return new(dns.Msg).SetRcode(m, code), nil }}}
-	cfg := &Config{Resolvers: map[string]*Resolver{"resolver_unfiltered": resolver}}
-	for _, want := range []string{Unknown, Warning, Healthy} {
-		if want == Healthy {
-			code = dns.RcodeNameError
-		}
-		_, _, err := resolver.resolve(t.Context(), new(dns.Msg).SetQuestion("example.test.", dns.TypeA), slog.Default())
-		if err != nil {
+	var code int
+	p := statsProxy(t, func(m *dns.Msg) (*dns.Msg, error) { return new(dns.Msg).SetRcode(m, code), nil })
+	for _, tc := range []struct {
+		rcode int
+		want  string
+	}{
+		{dns.RcodeServerFailure, Unknown},
+		{dns.RcodeServerFailure, Warning},
+		{dns.RcodeNameError, Healthy},
+		{dns.RcodeRefused, Unknown},
+	} {
+		code = tc.rcode
+		if _, err := p.ResolveDomain(t.Context(), "example.test", 1, slog.Default()); err != nil {
 			t.Fatal(err)
 		}
 		var r Report
-		r.resolvers(time.Now(), cfg)
-		if r.Findings[0].Severity != want {
-			t.Fatalf("expected %s, got %+v", want, r.Findings)
+		r.resolvers(time.Now(), p.Config)
+		if r.Findings[0].Severity != tc.want {
+			t.Fatalf("expected %s, got %+v", tc.want, r.Findings)
 		}
+	}
+}
+
+func TestResolverHealthTracksDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int
+		truncated bool
+		ede       uint16
+		want      string
+	}{
+		{"refused", dns.RcodeRefused, false, 0, Warning},
+		{"format error", dns.RcodeFormatError, false, 0, Warning},
+		{"incomplete", dns.RcodeSuccess, true, 0, Warning},
+		{"policy refusal", dns.RcodeRefused, false, dns.ExtendedErrorCodeFiltered, Healthy},
+		{"no data", dns.RcodeSuccess, false, 0, Healthy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := statsProxy(t, func(q *dns.Msg) (*dns.Msg, error) {
+				r := negative(q, tc.ede)
+				r.Rcode, r.Truncated = tc.code, tc.truncated
+				return r, nil
+			})
+			for i := range 2 {
+				_, err := p.ResolveDomain(t.Context(), "example.test", uint16(i), slog.Default())
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var r Report
+			r.resolvers(time.Now(), p.Config)
+			if got := r.Findings[0].Severity; got != tc.want {
+				t.Errorf("expected %s, got %s", tc.want, got)
+			}
+			status := p.Config.resolverStatus()["anti_porn"]
+			if status.Checked <= 0 || (status.State == "Exchange failed") != (tc.want == Warning) {
+				t.Errorf("dashboard disagrees with expected %s: %+v", tc.want, status)
+			}
+		})
 	}
 }

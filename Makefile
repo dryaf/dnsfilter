@@ -35,15 +35,21 @@ CONTAINER_ENGINE ?= podman
 CONTAINER_IMAGE ?= localhost/dnsfilter:local
 CONTAINER_ARCH ?= $(shell go env GOHOSTARCH)
 
-.PHONY: setup doctor recover setup-wg check preflight deps help lint format test test-deploy build container-binary container-build logs deploy deploy-config
+.PHONY: setup doctor recover setup-wg check preflight deps help lint format test test-deploy bench bench-lists build dist verify-dist test-wireguard release-check container-binary container-build logs deploy deploy-config
 
 help:
 	@echo "Available commands:"
 	@echo "  deps          - Install development dependencies"
 	@echo "  lint          - Run linters"
 	@echo "  test          - Run tests"
+	@echo "  bench         - Measure DNS throughput, latency and concurrent bursts"
+	@echo "  bench-lists   - Replace a million-entry list in a temporary SQLite database"
 	@echo "  test-deploy   - Test deployment recovery locally (requires Ansible)"
 	@echo "  build         - Build binary locally (for verification)"
+	@echo "  dist          - Package Linux amd64 and arm64 archives and SHA-256 checksums"
+	@echo "  verify-dist   - Reproduce both archives and smoke-test the native package"
+	@echo "  test-wireguard - Rehearse a packaged upgrade and rollback over isolated WireGuard"
+	@echo "  release-check - Run local release checks, build and verify both targets"
 	@echo "  container-build - Build a local Podman/Docker image"
 	@echo "  setup         - Guide a WireGuard installation or upgrade"
 	@echo "  doctor        - Read gateway health (JSON=yes or PROBE=yes optional)"
@@ -70,9 +76,33 @@ test:
 	go test -race -covermode=atomic -coverprofile=coverage.out ./...
 	go tool cover -func=coverage.out
 
+bench:
+	go test ./lib -run '^$$' -bench '^BenchmarkDNS(Burst)?$$' -cpu=1,4 -benchtime=500ms -count=3 -benchmem
+
+bench-lists:
+	go test ./internal/policy -run '^$$' -bench '^BenchmarkReplaceMillion$$' -cpu=4 -benchtime=1x -benchmem
+
 test-deploy:
 	python3 tests/deployment_test.py
 	python3 tests/operations_test.py
+
+dist:
+	python3 tasks/dist.py build
+
+verify-dist:
+	python3 tasks/dist.py verify
+
+test-wireguard:
+	python3 tasks/dist.py verify --wireguard
+
+release-check:
+	go mod verify
+	go vet ./...
+	$(MAKE) lint
+	go test -race -count=1 ./...
+	$(MAKE) test-deploy
+	$(MAKE) dist
+	$(MAKE) verify-dist
 
 # Build the Linux binary (Local Verification)
 build:

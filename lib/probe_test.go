@@ -11,7 +11,7 @@ import (
 )
 
 func TestDNSProbeRequiresBothTransportsAndSuccessfulAnswers(t *testing.T) {
-	for _, mode := range []string{"healthy", "UDP truncated", "TCP failure", "UDP failure"} {
+	for _, mode := range []string{"healthy", "UDP truncated", "TCP failure", "UDP failure", "wrong NS owner", "wrong answer type", "TCP truncated"} {
 		t.Run(mode, func(t *testing.T) {
 			tcp, err := net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
@@ -65,7 +65,13 @@ func probeTestHandler(t *testing.T, mode string, udpCalls, tcpCalls *atomic.Int3
 		}
 		reply := new(dns.Msg).SetReply(query)
 		reply.Answer = []dns.RR{&dns.NS{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 60}, Ns: "a.root-servers.net."}}
-		if !tcp && mode == "UDP truncated" {
+		if mode == "wrong NS owner" {
+			reply.Answer[0].Header().Name = "example.test."
+		}
+		if mode == "wrong answer type" {
+			reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+		}
+		if (!tcp && mode == "UDP truncated") || (tcp && mode == "TCP truncated") {
 			reply.Truncated = true
 			reply.Answer = nil
 		}
@@ -77,4 +83,35 @@ func probeTestHandler(t *testing.T, mode string, udpCalls, tcpCalls *atomic.Int3
 			t.Error(err)
 		}
 	})
+}
+
+func TestLoopbackProbesBypassSharedCache(t *testing.T) {
+	var calls int
+	p := statsProxy(t, func(q *dns.Msg) (*dns.Msg, error) {
+		calls++
+		if calls > 1 {
+			return new(dns.Msg).SetRcode(q, dns.RcodeRefused), nil
+		}
+		r := new(dns.Msg).SetReply(q)
+		r.Answer = []dns.RR{&dns.NS{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 60}, Ns: "ns.test."}}
+		return r, nil
+	})
+	peer := &net.UDPAddr{IP: net.ParseIP("10.99.0.2")}
+	query := func(remote net.Addr, want int) {
+		t.Helper()
+		w := &mockResponseWriter{remoteAddr: remote}
+		q := new(dns.Msg).SetQuestion(".", dns.TypeNS)
+		q.SetEdns0(maxUDPPayloadSize, false)
+		p.Resolve(w, q)
+		if w.lastMsg == nil || w.lastMsg.Rcode != want {
+			t.Errorf("%s: expected %s, got %v", remote, dns.RcodeToString[want], w.lastMsg)
+		}
+	}
+	query(peer, dns.RcodeSuccess)
+	query(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, dns.RcodeRefused)
+	query(&net.TCPAddr{IP: net.IPv6loopback}, dns.RcodeRefused)
+	query(peer, dns.RcodeSuccess)
+	if m := p.reporting.metrics(); calls != 3 || m.Admitted != 2 || m.cacheHits != 1 {
+		t.Errorf("upstream calls %d, metrics %+v", calls, m)
+	}
 }

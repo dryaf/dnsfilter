@@ -149,7 +149,11 @@ profiles: {{enabled: true}}
 blocklists: {{import_dir: {work}}}
 """)
         (work / "feed").write_text("blocked.example\n")
-        (work / "profiles").write_text("profiles: [{id: work, primary: unfiltered}]\nassignments: [{profile: work, cidr: 10.99.0.2/32}]\n")
+        (work / "profiles").write_text(
+            "profiles:\n  - id: work\n    primary: unfiltered\n"
+            "    rules: [{domain: games.example, scope: suffix, action: deny, schedule: 'mon,wed@22:00-07:00'}]\n"
+            "assignments: [{profile: work, cidr: 10.99.0.2/32}]\n"
+        )
         for args in [("add", "fixture", "domains", "file:feed"), ("refresh", "fixture"), ("enable", "fixture")]:
             self.admin(*args)
         preview = self.admin("profile-preview", work / "profiles")
@@ -303,7 +307,7 @@ blocklists: {{import_dir: {work}}}
         preview = self.admin("profile-preview", self.work / "profiles")
         self.admin("profile-apply", self.work / "profiles", str(preview["revision"]), preview["sha256"])
         plan = host.plan(name)
-        self.assertEqual(plan["schema"], 6)
+        self.assertEqual(plan["schema"], 7)
         with self.assertRaises(RuntimeError):
             host.restore(name, "invalid")
         self.assertFalse(self.actions)

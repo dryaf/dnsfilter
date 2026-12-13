@@ -1,0 +1,39 @@
+{{define "activity"}}
+<section class="activity">
+<div class="spread">
+  <div><h2>{{.Title}}</h2><p>{{.Note}}</p></div>
+  <div class="legend"><span>All requests</span><span>Confirmed blocks</span></div>
+</div>
+{{if .Peak}}
+<div class="plot" aria-hidden="true">
+  <div class="scale"><span>{{.Peak}}</span><span>0</span></div>
+  {{range .Bars}}<div class="bar-slot" title="{{.Description}}">
+    <svg viewBox="0 0 24 100" preserveAspectRatio="none">
+      <g transform="translate(0 100) scale(1 -1)">
+      <rect width="24" height="{{.Height}}" rx="2"/>
+      <rect class="blocks" width="24" height="{{.BlockHeight}}" rx="2"/>
+      </g>
+    </svg>
+    <span>{{.Tick}}</span>
+  </div>{{end}}
+</div>
+<details><summary>View exact counts</summary>
+<div class="scroll"><table><thead><tr><th>UTC</th><th>Requests</th><th>Confirmed</th><th>Inferred</th></tr></thead>
+<tbody>{{range .Bars}}<tr><td>{{.Label}}</td><td>{{.Requests}}</td><td>{{.Confirmed}}</td><td>{{.Inferred}}</td></tr>{{end}}</tbody></table></div></details>
+{{else}}<p class="empty">No requests recorded in this window.</p>{{end}}
+</section>
+{{end}}
+
+{{define "resolvers"}}
+<section><h2>Resolver performance</h2>
+<p>Last 64 completed exchanges per resolver. Median and 95th percentile use successful replies only. Canceled exchanges are excluded.</p>
+{{range $name,$r:=.Resolvers}}
+<div class="resolver">
+ <div><b>{{$name}}</b> · {{$r.Protocol}}<p>{{$r.State}} · {{stamp $r.Checked}}</p></div>
+ {{if $r.Samples}}
+ <div><span>Median</span><b>{{if $r.Replies}}{{printf "%.1f" $r.P50}} ms{{else}}—{{end}}</b></div>
+ <div><span>p95</span><b>{{if $r.Replies}}{{printf "%.1f" $r.P95}} ms{{else}}—{{end}}</b></div>
+ <div><span>Failures</span><b>{{if $r.Failures}}<span class="tag warn">{{$r.Failures}} / {{$r.Samples}}</span>{{else}}0 / {{$r.Samples}}{{end}}</b></div>
+ {{end}}
+</div>{{else}}<p>No resolvers configured.</p>{{end}}
+</section>{{end}}

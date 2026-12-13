@@ -235,3 +235,23 @@ func (s *Store) Updates(ctx context.Context, now time.Time, limit int) ([]Update
 	}
 	return updates, rows.Err()
 }
+
+// WeeklyActivity groups retained counters independently of the raw table's row limit.
+func (s *Store) WeeklyActivity(ctx context.Context, now time.Time) ([]Hour, error) {
+	start := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -6)
+	rows, err := s.db.QueryContext(ctx, `SELECT hour/86400*86400 AS day,outcome,sum(count)
+ FROM statistics_hourly WHERE hour>=? AND hour>? AND hour<=? GROUP BY day,outcome`, start.Unix(), now.Add(-s.retention.Statistics).Unix(), now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var result []Hour
+	for rows.Next() {
+		var h Hour
+		if err := rows.Scan(&h.Start, &h.Outcome, &h.Count); err != nil {
+			return nil, err
+		}
+		result = append(result, h)
+	}
+	return result, rows.Err()
+}

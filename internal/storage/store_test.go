@@ -60,8 +60,8 @@ func TestInitializeAndRestart(t *testing.T) {
 	for i := range 2 {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			s := openStore(t, path)
-			checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", fmt.Sprint(schemaVersion))
-			checkValue(t, s.db, "PRAGMA user_version", fmt.Sprint(schemaVersion))
+			checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", fmt.Sprint(SchemaVersion))
+			checkValue(t, s.db, "PRAGMA user_version", fmt.Sprint(SchemaVersion))
 			checkValue(t, s.db, "PRAGMA journal_mode", "wal")
 			checkValue(t, s.db, "PRAGMA foreign_keys", "1")
 			checkValue(t, s.db, "PRAGMA busy_timeout", "1000")
@@ -79,7 +79,7 @@ func TestInitializeAndRestart(t *testing.T) {
 				}
 			}
 			m := s.Metrics()
-			if m.FreeBytes == 0 || m.SchemaVersion != schemaVersion || m.SizeBytes == 0 {
+			if m.FreeBytes == 0 || m.SchemaVersion != SchemaVersion || m.SizeBytes == 0 {
 				t.Fatalf("metrics: %+v", m)
 			}
 			s.db.SetMaxIdleConns(0)
@@ -159,13 +159,13 @@ func TestMigrationFailureRollsBack(t *testing.T) {
 	checkValue(t, db, "PRAGMA user_version", "0")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := s.migrate(ctx, 0, schemaVersion, migrations); !errors.Is(err, context.Canceled) {
+	if err := s.migrate(ctx, 0, SchemaVersion, migrations); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled migration: %v", err)
 	}
-	if err := s.migrate(t.Context(), 0, schemaVersion, migrations); err != nil {
+	if err := s.migrate(t.Context(), 0, SchemaVersion, migrations); err != nil {
 		t.Fatal(err)
 	}
-	checkValue(t, db, "PRAGMA user_version", fmt.Sprint(schemaVersion))
+	checkValue(t, db, "PRAGMA user_version", fmt.Sprint(SchemaVersion))
 }
 
 func TestBackupAndRestore(t *testing.T) {
@@ -241,7 +241,7 @@ func TestDiskFullRollback(t *testing.T) {
 	if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_FULL || s.Metrics().WriteFailures != 1 {
 		t.Fatalf("expected SQLITE_FULL: %v", err)
 	}
-	checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", fmt.Sprint(schemaVersion))
+	checkValue(t, s.db, "SELECT count(*) FROM schema_migrations", fmt.Sprint(SchemaVersion))
 	execSQL(t, s.db, "PRAGMA max_page_count=500")
 	execSQL(t, s.db, "CREATE TABLE recovered(n)")
 }
@@ -400,56 +400,105 @@ func readTestFile(t *testing.T, path string) []byte {
 	return data
 }
 
-func TestUpgradeListScope(t *testing.T) {
-	for _, version := range []int{4, 5} {
+func TestUpgradePreviousSchemas(t *testing.T) {
+	for version := 1; version < SchemaVersion; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "state", "gateway.db")
-			if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+			createHistoricalDatabase(t, path, version)
+			if err := Check(t.Context(), path); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(path, nil, 0600); err != nil {
-				t.Fatal(err)
+			db := openStore(t, path).db
+			checkValue(t, db, "PRAGMA user_version", fmt.Sprint(SchemaVersion))
+			if version >= 2 {
+				checkValue(t, db, "SELECT d.name FROM blocklists b JOIN domain_sources s ON s.revision=b.active JOIN domains d ON d.id=s.domain WHERE b.name='base'", "block.test")
+				checkValue(t, db, "SELECT count(*) FROM blocklists WHERE profiles_only=0 AND enabled=(name='base')", "2")
+				checkValue(t, db, "SELECT count(*) FROM custom_rules WHERE schedule='' AND action='deny'", "1")
 			}
-			db, err := connect(path, false)
-			if err != nil {
-				t.Fatal(err)
+			if version >= 3 {
+				checkValue(t, db, "SELECT count FROM statistics_hourly WHERE source='resolver'", "42")
 			}
-			defer func() { _ = db.Close() }()
-			entries, err := migrations.ReadDir("migrations")
-			if err != nil {
-				t.Fatal(err)
+			if version >= 4 {
+				checkValue(t, db, "SELECT history_rows FROM settings WHERE id=1", "50")
 			}
-			files := fstest.MapFS{}
-			for _, entry := range entries[:version] {
-				name := "migrations/" + entry.Name()
-				data, err := migrations.ReadFile(name)
-				if err != nil {
-					t.Fatal(err)
-				}
-				files[name] = &fstest.MapFile{Data: data}
-			}
-			s := &Store{path: path, db: db}
-			if err = s.upgrade(t.Context(), version, files); err != nil {
-				t.Fatal(err)
-			}
-			execSQL(t, db, "INSERT INTO blocklists(name,location,format,enabled) VALUES('base','file:base','domains',1),('paused','file:paused','domains',0)")
-			if version == 5 {
-				execSQL(t, db, "INSERT INTO profiles VALUES('home',0,'inherit','local'); INSERT INTO profile_lists VALUES('home','base')")
-			}
-			if err = s.upgrade(t.Context(), schemaVersion, migrations); err != nil {
-				t.Fatal(err)
-			}
-			checkValue(t, db, "SELECT count(*) FROM blocklists WHERE profiles_only=0 AND enabled=(name='base')", "2")
-			if version == 5 {
+			if version >= 5 {
 				checkValue(t, db, "SELECT source FROM profile_lists WHERE profile='home'", "base")
+				checkValue(t, db, "SELECT count(*) FROM profile_rules WHERE schedule='' AND action='allow'", "1")
 			}
-			filesBefore, err := filepath.Glob(path + ".before-v6-*")
+			filesBefore, err := filepath.Glob(fmt.Sprintf("%s.before-v%d-*", path, SchemaVersion))
 			if err != nil || len(filesBefore) != 1 {
 				t.Fatal("missing pre-upgrade snapshot", err)
 			}
-			if err = Check(t.Context(), filesBefore[0]); err != nil {
+			backup, err := connect(filesBefore[0], true)
+			if err != nil {
 				t.Fatal(err)
+			}
+			defer func() { _ = backup.Close() }()
+			if got, err := inspect(t.Context(), backup); err != nil || got != version {
+				t.Fatalf("snapshot schema %d, want %d, error %v", got, version, err)
 			}
 		})
 	}
+}
+
+func createHistoricalDatabase(t *testing.T, path string, version int) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := connect(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	files := migrationsThrough(t, version)
+	s := &Store{path: path, db: db}
+	if err = s.upgrade(t.Context(), version, files); err != nil {
+		t.Fatal(err)
+	}
+	if version >= 2 {
+		execSQL(t, db, `INSERT INTO blocklists(name,location,format,enabled)
+			VALUES('base','file:base','domains',1),('paused','file:paused','domains',0);
+			INSERT INTO domains VALUES(1,'block.test');
+			INSERT INTO revisions VALUES(1,1,'digest',1,'','',1);
+			INSERT INTO domain_sources VALUES(1,1);
+			UPDATE blocklists SET active=1 WHERE name='base';
+			INSERT INTO custom_rules VALUES(1,'exact','deny',0)`)
+	}
+	if version >= 3 {
+		execSQL(t, db, "INSERT INTO statistics_hourly VALUES(3600,'ordinary','resolver',42)")
+	}
+	if version >= 4 {
+		execSQL(t, db, "UPDATE settings SET history_rows=50 WHERE id=1")
+	}
+	if version >= 5 {
+		execSQL(t, db, `INSERT INTO profiles VALUES('home',0,'inherit','local');
+			INSERT INTO profile_lists VALUES('home','base');
+			INSERT INTO profile_rules VALUES('home',1,'suffix','allow',0)`)
+	}
+}
+
+func migrationsThrough(t *testing.T, version int) fstest.MapFS {
+	t.Helper()
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := fstest.MapFS{}
+	for _, entry := range entries[:version] {
+		name := "migrations/" + entry.Name()
+		data, err := migrations.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = &fstest.MapFile{Data: data}
+	}
+	return files
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,9 +18,9 @@ import (
 var arity = map[string][2]int{
 	"profiles": {1, 1}, "profile-preview": {2, 2}, "profile-apply": {4, 4},
 	"statistics": {1, 1}, "observations": {1, 1}, "purge-observations": {1, 1},
-	"list": {1, 1}, "rules": {1, 1}, "check": {2, 2}, "export": {2, 2}, "add": {4, 4}, "refresh": {2, 3},
+	"list": {1, 1}, "rules": {1, 1}, "check": {2, 3}, "export": {2, 2}, "add": {4, 4}, "refresh": {2, 3},
 	"enable": {2, 2}, "enable-profiles": {2, 2}, "disable": {2, 2}, "rollback": {2, 2}, "remove": {2, 2},
-	"allow": {3, 4}, "deny": {3, 4}, "revoke": {3, 3},
+	"allow": {3, 5}, "deny": {3, 5}, "revoke": {3, 3},
 }
 
 // Execute implements both live and exclusive offline administration.
@@ -30,7 +31,7 @@ func (m *Manager) Execute(ctx context.Context, args []string) (any, error) {
 	cmd := args[0]
 	limits := arity[cmd]
 	if len(args) < limits[0] || len(args) > limits[1] {
-		return nil, errors.New("expected profiles, profile-preview FILE, profile-apply FILE REVISION SHA256, statistics, observations, purge-observations, list, rules, check DOMAIN, add ID FORMAT LOCATION, refresh ID [SHA256], export|enable|enable-profiles|disable|remove|rollback ID, allow|deny DOMAIN exact|suffix [DURATION] or revoke DOMAIN exact|suffix")
+		return nil, errors.New("expected profiles, profile-preview FILE, profile-apply FILE REVISION SHA256, statistics, observations, purge-observations, list, rules, check DOMAIN [YYYY-MM-DDTHH:MM], add ID FORMAT LOCATION, refresh ID [SHA256], export|enable|enable-profiles|disable|remove|rollback ID, allow|deny DOMAIN exact|suffix [DURATION] [DAYS@HH:MM-HH:MM] or revoke DOMAIN exact|suffix")
 	}
 	return m.executeValidated(ctx, args)
 }
@@ -51,11 +52,7 @@ func (m *Manager) executeValidated(ctx context.Context, args []string) (any, err
 	case "rules":
 		return m.Rules(), nil
 	case "check":
-		name, err := Canonical(args[1])
-		if err != nil {
-			return nil, err
-		}
-		return m.Snapshot().Match(name, true, time.Now().Unix()), nil
+		return m.checkAt(args)
 	case "export":
 		return m.export(ctx, args[1])
 	case "add":
@@ -69,6 +66,21 @@ func (m *Manager) executeValidated(ctx context.Context, args []string) (any, err
 	}
 }
 
+func (m *Manager) checkAt(args []string) (Decision, error) {
+	name, err := Canonical(args[1])
+	if err != nil {
+		return Decision{}, err
+	}
+	now := time.Now().Unix()
+	if len(args) == 3 {
+		now, err = ParseTestTime(args[2])
+		if err != nil {
+			return Decision{}, err
+		}
+	}
+	return m.Snapshot().Match(name, true, now), nil
+}
+
 func (m *Manager) refreshCommand(ctx context.Context, args []string) (any, error) {
 	var approval string
 	if len(args) == 3 {
@@ -80,7 +92,7 @@ func (m *Manager) refreshCommand(ctx context.Context, args []string) (any, error
 	return m.source(args[1])
 }
 
-// Rules returns active rules in domain order.
+// Rules returns unexpired rules, including those outside their windows, in domain order.
 func (m *Manager) Rules() []Rule {
 	rules := []Rule{}
 	now := time.Now().Unix()
@@ -95,12 +107,25 @@ func (m *Manager) Rules() []Rule {
 
 func (m *Manager) ruleCommand(ctx context.Context, args []string, expected int64) (any, error) {
 	rule := Rule{Domain: args[1], Scope: args[2], Action: args[0]}
+	if len(args) == 5 || len(args) == 4 && strings.Contains(args[3], "@") {
+		schedule := args[len(args)-1]
+		if schedule == "" {
+			return nil, errors.New("missing schedule")
+		}
+		if err := rule.SetSchedule(schedule); err != nil {
+			return nil, err
+		}
+		args = args[:len(args)-1]
+	}
 	if len(args) == 4 {
 		ttl, err := time.ParseDuration(args[3])
 		if err != nil || ttl < time.Second {
 			return nil, errors.New("expected a duration of at least one second")
 		}
 		rule.Expires = time.Now().Add(ttl).Unix()
+	}
+	if !rule.CanRun(time.Now().Unix()) {
+		return nil, errors.New("rule expires before its first scheduled window")
 	}
 	return "updated", m.editRule(ctx, rule, expected)
 }

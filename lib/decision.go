@@ -20,17 +20,19 @@ const (
 // decision travels with the answer and survives stripping per-exchange OPTs.
 // It deliberately contains no client, query name, timestamp or upstream text.
 type decision struct {
-	outcome string
-	source  string
-	matches []string
-	ede     uint16
-	alias   bool
+	outcome   string
+	source    string
+	matches   []string
+	ede       uint16
+	alias     bool
+	scheduled bool
 }
 
 type resolution struct {
-	msg      *dns.Msg
-	decision decision
-	cached   bool
+	msg       *dns.Msg
+	decision  decision
+	cached    bool
+	coalesced bool
 }
 
 func (d *decision) match(source string) {
@@ -40,7 +42,7 @@ func (d *decision) match(source string) {
 }
 
 func localDecision(d policy.Decision) decision {
-	result := decision{outcome: confirmed}
+	result := decision{outcome: confirmed, scheduled: d.Winner.Schedule != ""}
 	if d.ProfileRule {
 		result.match("profile-rule")
 	} else if d.Custom {
@@ -118,53 +120,35 @@ func classify(msg *dns.Msg, role string) decision {
 
 // Only the selected filtering answer can confirm an upstream block. Keep
 // evidence from other matching roles for explanation without counting twice.
-func selected(results []resolveResult, selected int, primary string) resolution {
-	role := func(i int) string {
-		if i == 0 {
-			return primary
-		}
-		return "ads"
-	}
-	msg := results[selected].msg
-	d := classify(msg, role(selected))
+func selected(results []resolveResult, index int) resolution {
+	d := results[index].decision
 	for i, r := range results {
-		if i == selected {
+		if i == index {
 			continue
 		}
-		other := classify(r.msg, role(i))
-		if d.outcome != confirmed && other.outcome == failure {
-			d = decision{outcome: failure, source: role(i)}
+		if d.outcome != confirmed && r.decision.outcome == failure {
+			d = r.decision
 		}
 		if d.outcome == confirmed || d.outcome == inferred {
-			for _, source := range other.matches {
+			for _, source := range r.decision.matches {
 				d.match(source)
 			}
 		}
 	}
-	return resolution{msg: msg, decision: d}
+	return resolution{msg: results[index].msg, decision: d}
 }
 
-func reportable(r *dns.Msg, addr net.Addr) bool {
+func reportable(r *dns.Msg) bool {
 	if r.Response || r.Opcode != dns.OpcodeQuery || len(r.Question) != 1 {
 		return false
 	}
 	q := r.Question[0]
-	if _, valid := dns.IsDomainName(q.Name); !valid || q.Qtype == 0 || q.Qclass == 0 {
-		return false
-	}
-	if q.Name == "." && q.Qtype == dns.TypeNS && q.Qclass == dns.ClassINET {
-		switch a := addr.(type) {
-		case *net.UDPAddr:
-			return !a.IP.IsLoopback()
-		case *net.TCPAddr:
-			return !a.IP.IsLoopback()
-		}
-	}
-	return true
+	_, valid := dns.IsDomainName(q.Name)
+	return valid && q.Qtype != 0 && q.Qclass != 0
 }
 
 func (p *DNSFilter) record(q dns.Question, result resolution, at time.Time) {
-	p.reporting.record(result.decision.outcome, result.cached)
+	p.reporting.record(result.decision.outcome, result.cached, at, p.Config.Dashboard.Admin.Enabled)
 	if c := p.collector.Load(); c != nil {
 		c.submit(q, result, at)
 	}

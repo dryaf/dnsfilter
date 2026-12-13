@@ -93,6 +93,8 @@ func diagnose(file string, wg, probe bool) lib.Report {
 		r.Add(now, "network.wg0", state, "WireGuard", message, "Check ip address show wg0 and allowed_clients.", "Run -checkGateway -wg.")
 	}
 	r.AdminFiles(now, cfg.Dashboard.Admin)
+	// Include any new resolver evidence from these probes in this report.
+	probePaths(&r, cfg.ListenAddr, probe)
 	live := runtimeFindings(cfg.MetricsAddr)
 	if len(live) == 0 {
 		r.Add(now, "runtime.read", lib.Unknown, "Runtime", "No local runtime sample. Resolver health and recent failures are unknown.", "Check the service and loopback metrics listener.", "Repeat -doctor while running.")
@@ -100,7 +102,6 @@ func diagnose(file string, wg, probe bool) lib.Report {
 		r.MergeRuntime(now, live)
 	}
 	savedPolicy(&r, now, cfg, len(live) == 0)
-	probePaths(&r, cfg.ListenAddr, probe)
 	return r
 }
 
